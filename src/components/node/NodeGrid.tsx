@@ -4,6 +4,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import {
   Activity,
   Server,
+  ServerOff,
   Sparkles,
 } from "lucide-react";
 import { Flag } from "@/components/ui/Flag";
@@ -35,6 +36,7 @@ import { usePriceVisibility } from "@/hooks/usePriceVisibility";
 import { calculateCostSummary, getExchangeRates, readCachedExchangeRates } from "@/utils/cost";
 import { useHiddenNodeUuids } from "@/hooks/useVisibleNodes";
 import {
+  filterHomeNodes,
   getHomeGroupLabel,
   getHomeGroupOptions,
   getHomeRegionOptions,
@@ -43,7 +45,6 @@ import {
   sortHomeGroupOptions,
   type HomeRegionOption,
 } from "@/utils/homeNodes";
-import { getDisplayRegionCode } from "@/utils/geo";
 import { useHomeSort } from "@/hooks/useHomeSort";
 import { useHomeNodeOrder } from "@/hooks/useHomeNodeOrder";
 import { useHourlyClock, useMinuteClock } from "@/hooks/useClock";
@@ -93,6 +94,7 @@ type MiniGridStyle = CSSProperties & { "--mini-card-min-width": string };
 const UUID_KEY_SEPARATOR = ",";
 const HOME_GROUP_PARAM = "homeGroup";
 const HOME_REGION_PARAM = "homeRegion";
+const HOME_STATUS_PARAM = "homeStatus";
 
 type IdleCapableWindow = Window & {
   requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
@@ -648,6 +650,7 @@ export function NodeGrid() {
   const sortDirection = sortEnabled ? sort.direction : themeSettings.homeSortDirection;
   const requestedGroup = homeParams.get(HOME_GROUP_PARAM) ?? HOME_ALL_GROUP;
   const requestedRegion = homeParams.get(HOME_REGION_PARAM) ?? HOME_ALL_REGION;
+  const offlineOnly = homeParams.get(HOME_STATUS_PARAM) === "offline";
   useHomepagePingOverview(mode);
 
   // 仅首次打开首页时延后一帧挂载卡片。再次进入时，滚动恢复需要完整的页面高度。
@@ -1052,7 +1055,7 @@ export function NodeGrid() {
         : visibleNodes.filter((node) => getHomeGroupLabel(node.group) === selectedGroup),
     [visibleNodes, selectedGroup],
   );
-  // 地区选项在分组筛选之后统计,让国旗计数反映当前分组内的分布。
+  // 地区选项反映当前分组，实时在线状态变化时保留已选地区。
   const regionOptions = useMemo(
     () => getHomeRegionOptions(groupFilteredNodes),
     [groupFilteredNodes],
@@ -1062,13 +1065,10 @@ export function NodeGrid() {
       ? requestedRegion
       : HOME_ALL_REGION;
   const filteredNodes = useMemo(
-    () =>
-      selectedRegion === HOME_ALL_REGION
-        ? groupFilteredNodes
-        : groupFilteredNodes.filter((node) => getDisplayRegionCode(node.region) === selectedRegion),
-    [groupFilteredNodes, selectedRegion],
+    () => filterHomeNodes(groupFilteredNodes, selectedRegion, offlineOnly),
+    [groupFilteredNodes, selectedRegion, offlineOnly],
   );
-  // 排序在分组筛选之后。离线永远沉底(写死,见 homeSort);实时网速走防抖(键平滑+滞回+5s 重排)。
+  // 先筛选再排序，离线节点始终沉底。实时网速每 5 秒按平滑后的速率和滞回门槛重排。
   const orderedNodes = useHomeNodeOrder({
     nodes: filteredNodes,
     field: sortField,
@@ -1077,12 +1077,14 @@ export function NodeGrid() {
     priceByUuid,
   });
 
-  const updateFilters = useCallback((group: string, region: string) => {
+  const updateFilters = useCallback((group: string, region: string, offline = offlineOnly) => {
     const next = new URLSearchParams(homeParams);
     if (group === HOME_ALL_GROUP) next.delete(HOME_GROUP_PARAM);
     else next.set(HOME_GROUP_PARAM, group);
     if (region === HOME_ALL_REGION) next.delete(HOME_REGION_PARAM);
     else next.set(HOME_REGION_PARAM, region);
+    if (offline) next.set(HOME_STATUS_PARAM, "offline");
+    else next.delete(HOME_STATUS_PARAM);
     const nextSearch = next.toString();
     if (nextSearch === homeParams.toString()) return;
     // 筛选属于当前首页历史项，筛选操作本身不新增后退步骤。
@@ -1090,7 +1092,7 @@ export function NodeGrid() {
       { pathname, search: nextSearch, hash },
       { replace: true, preventScrollReset: true, state },
     );
-  }, [hash, homeParams, navigate, pathname, state]);
+  }, [hash, homeParams, navigate, offlineOnly, pathname, state]);
 
   useEffect(() => {
     // 登录状态和节点列表到齐后，才能判断过滤条件是否已经失效。
@@ -1213,7 +1215,7 @@ export function NodeGrid() {
     </>
   );
 
-  if (visibleNodes.length === 0) {
+  if (visibleNodes.length === 0 && !offlineOnly) {
     return (
       <>
         {homeHeader}
@@ -1275,26 +1277,37 @@ export function NodeGrid() {
             </div>
           </div>
         )}
-        {((!showHomeOverview && showHomeSort) || showGroupTabs) && (
-          <div className="home-controls-bar mb-4">
-            {showGroupTabs && (
-              <GroupTabs
-                groups={groupOptions}
-                selectedGroup={selectedGroup}
-                 onSelectGroup={(group) => updateFilters(group, selectedRegion)}
-              />
-            )}
-            {!showHomeOverview && showHomeSort && <HomeSortControl state={sort} />}
-          </div>
-        )}
+        <div className="home-controls-bar mb-4">
+          <button
+            type="button"
+            className="control-button home-offline-toggle"
+            aria-pressed={offlineOnly}
+            onClick={() => updateFilters(selectedGroup, selectedRegion, !offlineOnly)}
+          >
+            <ServerOff size={14} aria-hidden="true" />
+            仅离线
+          </button>
+          {showGroupTabs && (
+            <GroupTabs
+              groups={groupOptions}
+              selectedGroup={selectedGroup}
+              onSelectGroup={(group) => updateFilters(group, selectedRegion)}
+            />
+          )}
+          {!showHomeOverview && showHomeSort && <HomeSortControl state={sort} />}
+        </div>
         {showRegionBar && (
           <RegionTabs
             regions={regionOptions}
             selectedRegion={selectedRegion}
-             onSelectRegion={(region) => updateFilters(selectedGroup, region)}
+            onSelectRegion={(region) => updateFilters(selectedGroup, region)}
           />
         )}
-        {isList ? (
+        {offlineOnly && orderedUuids.length === 0 ? (
+          <p role="status" className="py-10 text-center text-[14px] text-(--text-tertiary)">
+            当前筛选条件下暂无离线服务器
+          </p>
+        ) : isList ? (
           cardsReady ? <NodeListView uuids={orderedUuids} /> : null
         ) : showTrafficPopover ? (
           <TodayTrafficStatsProvider uuids={trafficUuids}>

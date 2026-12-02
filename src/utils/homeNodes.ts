@@ -39,6 +39,19 @@ export function getHomeRegionOptions(nodes: HomeNodeSummary[]): HomeRegionOption
   );
 }
 
+export function filterHomeNodes(
+  nodes: HomeNodeSummary[],
+  region: string,
+  offlineOnly: boolean,
+): HomeNodeSummary[] {
+  if (region === HOME_ALL_REGION && !offlineOnly) return nodes;
+  return nodes.filter(
+    (node) =>
+      (!offlineOnly || node.online === false) &&
+      (region === HOME_ALL_REGION || getDisplayRegionCode(node.region) === region),
+  );
+}
+
 export function getHomeGroupLabel(group: string) {
   return group.trim();
 }
@@ -68,15 +81,14 @@ export function normalizeHomeGroupOrder(value: unknown): string[] {
 }
 
 /**
- * 按用户配置的 `order` 给 `groups` 排序:仍存在的已配置 group 排在前面(按配置顺序),其余 group
- * 保持原本首次出现的顺序。没设排序时原样返回 `groups`。
+ * 已配置的分组按指定顺序优先展示。其余分组先展示拉丁字母开头的名称，
+ * 再展示其他名称，两类各自保持首次出现的顺序。
  */
 export function sortHomeGroupOptions(groups: string[], order: string[]): string[] {
-  if (order.length === 0) return groups;
-
   const available = new Set(groups);
   const seen = new Set<string>();
   const result: string[] = [];
+  const trailingGroups: string[] = [];
 
   for (const group of order) {
     if (available.has(group) && !seen.has(group)) {
@@ -87,9 +99,13 @@ export function sortHomeGroupOptions(groups: string[], order: string[]): string[
   for (const group of groups) {
     if (!seen.has(group)) {
       seen.add(group);
-      result.push(group);
+      const destination = /^\p{Script=Latin}/u.test(group) ? result : trailingGroups;
+      destination.push(group);
     }
   }
 
-  return result;
+  const sorted = [...result, ...trailingGroups];
+  return order.length === 0 && groups.every((group, index) => group === sorted[index])
+    ? groups
+    : sorted;
 }

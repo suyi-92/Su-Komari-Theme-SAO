@@ -4962,6 +4962,31 @@
   gap: 10px;
 }
 
+.home-offline-toggle {
+  display: inline-flex;
+  flex: none;
+  min-height: 36px;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  padding: 0 11px;
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.home-offline-toggle[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent-500) 12%, var(--surface-a));
+  border-color: color-mix(in srgb, var(--accent-500) 48%, var(--border));
+  color: var(--text-primary);
+}
+
+.home-offline-toggle:focus-visible {
+  outline: 2px solid var(--accent-500);
+  outline-offset: 2px;
+}
+
 .home-controls-bar+.home-region-bar {
   margin-top: -4px;
 }
