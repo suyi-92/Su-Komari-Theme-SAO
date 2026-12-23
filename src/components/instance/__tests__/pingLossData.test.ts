@@ -6,6 +6,15 @@ function sample(task_id: number, time: number, value: number, count?: number, lo
 }
 
 describe("Ping loss bands", () => {
+  it("clips the original samples for zoom and restores them on reset", () => {
+    const band = buildPingLossBands([sample(1, 90, 40, 2, 50), sample(1, 100, 40, 4, 0)], new Map([[1, 10]])).get(1)!;
+    expect(clipPingLossBand(band, 93, 99)).toMatchObject([
+      { start: 93, end: 95, sample: { time: 90, lost: 1 } },
+      { start: 95, end: 99, sample: { time: 100, lost: 0 } },
+    ]);
+    expect(clipPingLossBand(band, 85, 105)).toEqual(band);
+  });
+
   it("carries full-loss buckets independently of latency and keeps empty buckets unmeasured", () => {
     const bands = buildPingLossBands([
       sample(1, 0, 35, 10, 20),

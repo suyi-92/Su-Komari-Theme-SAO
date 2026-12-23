@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import {
   ArrowDown,
@@ -24,11 +24,12 @@ import { formatBytes } from "@/utils/format";
 import { HOMEPAGE_MULTI_PING_MIN_COUNT } from "@/utils/pingTasks";
 import {
   buildTrafficHeatSpectrum,
-  speedRateColor,
   speedRateColorFromBytes,
+  speedRateTextColor,
 } from "@/utils/metricTone";
 import { supportsFineHover } from "@/utils/mediaQuery";
 import { formatHealthBucketTooltip } from "./pingBucketText";
+import { resolveTouchBucketIndex, TOUCH_BUCKET_HOLD_MS } from "./touchBucketPick";
 import { MultiPingStatus } from "./MultiPingStatus";
 import {
   formatCompactBillingCycle,
@@ -110,19 +111,14 @@ function CompactGauge({
 
 function CompactInfoTile({
   label,
-  color,
   children,
 }: {
   label: string;
-  color: string;
   children: ReactNode;
 }) {
-  const style = { "--compact-info-color": color } as CSSProperties;
-
   return (
     <div
       className="compact-node-info-tile"
-      style={style}
       aria-label={label}
     >
       <span className="compact-node-info-content">{children}</span>
@@ -137,6 +133,7 @@ function CompactTrafficPulse({
   up: TrafficTrendSample[];
   down: TrafficTrendSample[];
 }) {
+  const { metricColors } = useThemeSettings();
   const upSelected = up.slice(-TRAFFIC_DOT_COUNT);
   const downSelected = down.slice(-TRAFFIC_DOT_COUNT);
   const upPadding = Math.max(0, TRAFFIC_DOT_COUNT - upSelected.length);
@@ -155,10 +152,10 @@ function CompactTrafficPulse({
         // 仅活跃点计算颜色,空闲点直接用中性色,省掉无谓的 formatByteRate。
         const style = {
           "--compact-traffic-dot-color": active
-            ? speedRateColorFromBytes(Math.max(upValue, downValue))
+            ? speedRateColorFromBytes(Math.max(upValue, downValue), metricColors)
             : "var(--progress-bg)",
           "--compact-traffic-dot-scale": active ? `${0.68 + level * 0.62}` : "0.48",
-          opacity: active ? 0.5 + level * 0.42 : 0.38,
+          opacity: active ? 0.45 + level * 0.4 : 0.34,
         } as CSSProperties;
 
         return (
@@ -214,6 +211,7 @@ function HealthBars({
   const themeSettings = useThemeSettings();
   const bars = buckets.slice(-HEALTH_BAR_COUNT);
   const containerRef = useRef<HTMLDivElement>(null);
+  const touchHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const activeIndex = hoveredIndex ?? selectedIndex;
@@ -235,6 +233,27 @@ function HealthBars({
     setSelectedIndex(Math.max(0, Math.min(bars.length - 1, next)));
   };
 
+  useEffect(
+    () => () => {
+      if (touchHoldTimerRef.current != null) clearTimeout(touchHoldTimerRef.current);
+    },
+    [],
+  );
+
+  /** 触屏：按在哪儿就选哪根柱子，命中判定挂在容器上（口径见 `touchBucketPick`）。 */
+  const handleTouchPick = (clientX: number) => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const next = resolveTouchBucketIndex(clientX, rect, bars.length);
+    if (next == null) return;
+    selectIndex(next);
+    if (touchHoldTimerRef.current != null) clearTimeout(touchHoldTimerRef.current);
+    touchHoldTimerRef.current = setTimeout(() => {
+      touchHoldTimerRef.current = null;
+      setSelectedIndex(null);
+    }, TOUCH_BUCKET_HOLD_MS);
+  };
+
   return (
     <div
       ref={containerRef}
@@ -250,6 +269,23 @@ function HealthBars({
       }}
       onBlur={() => {
         setHoveredIndex(null);
+        setSelectedIndex(null);
+      }}
+      onPointerDown={(event) => {
+        // 精细指针照旧走 hover / 点选那一套（下面每根柱子自己的 onClick）。
+        if (supportsFineHover(event.pointerType)) return;
+        handleTouchPick(event.clientX);
+      }}
+      onPointerMove={(event) => {
+        // 手指按着横向划过去时跟随；没按着不动它（触屏没有悬停）。
+        if (supportsFineHover(event.pointerType) || event.buttons === 0) return;
+        handleTouchPick(event.clientX);
+      }}
+      onPointerCancel={() => {
+        if (touchHoldTimerRef.current != null) {
+          clearTimeout(touchHoldTimerRef.current);
+          touchHoldTimerRef.current = null;
+        }
         setSelectedIndex(null);
       }}
       onKeyDown={(event) => {
@@ -284,6 +320,7 @@ function HealthBars({
           <span
             key={`${bucket.index}-${index}`}
             className="compact-node-health-bar"
+            data-hatched={kind === "loss" && slot.active && (bucket.loss ?? 0) > 0 && themeSettings.enablePingLossHatch || undefined}
             style={style}
             data-selected={selectedIndex === index ? "true" : "false"}
             aria-hidden="true"
@@ -308,14 +345,12 @@ function CompactHealthItem({
   label,
   value,
   unit,
-  color,
   children,
 }: {
   icon: ReactNode;
   label: string;
   value: string;
   unit?: string;
-  color: string;
   children: ReactNode;
 }) {
   return (
@@ -325,7 +360,7 @@ function CompactHealthItem({
           {icon}
           {label}
         </span>
-        <strong className="compact-node-health-value tabular" style={{ color }}>
+        <strong className="compact-node-health-value tabular">
           {value}
           {unit && <small>{unit}</small>}
         </strong>
@@ -422,6 +457,7 @@ function CompactNodeVitals({
   node: CompactNode;
   loadFraction: number;
 }) {
+  const { metricColors } = useThemeSettings();
   return (
     <div className="compact-node-vitals">
       <CompactGauge
@@ -430,7 +466,7 @@ function CompactNodeVitals({
         value={formatCompactPercent(node.cpuPct)}
         detail={`${node.cpu_cores || 0} 核`}
         fraction={node.cpuPct / 100}
-        color="var(--progress-cpu)"
+        color={metricColors.cpu}
       />
       <CompactGauge
         icon={<MemoryStick size={12} />}
@@ -438,7 +474,7 @@ function CompactNodeVitals({
         value={formatCompactPercent(node.ramPct)}
         detail={`${formatBytes(node.ramUsed)} / ${formatBytes(node.ramTotal)}`}
         fraction={node.ramPct / 100}
-        color="var(--progress-memory)"
+        color={metricColors.memory}
       />
       <CompactGauge
         icon={<HardDrive size={12} />}
@@ -446,7 +482,7 @@ function CompactNodeVitals({
         value={formatCompactPercent(node.diskPct)}
         detail={`${formatBytes(node.diskUsed)} / ${formatBytes(node.diskTotal)}`}
         fraction={node.diskPct / 100}
-        color="var(--progress-disk)"
+        color={metricColors.disk}
       />
       <CompactGauge
         icon={<Gauge size={12} />}
@@ -454,7 +490,7 @@ function CompactNodeVitals({
         value={node.load1.toFixed(2)}
         detail={`${node.load5.toFixed(2)} / ${node.load15.toFixed(2)}`}
         fraction={loadFraction}
-        color="var(--progress-load)"
+        color={metricColors.load}
       />
     </div>
   );
@@ -485,6 +521,7 @@ function CompactNodeInfoStrip({
   renewalPrice: string | null;
   isPriceVisible?: boolean;
 }) {
+  const { metricColors } = useThemeSettings();
   const infoTileCount =
     1 + (showTrafficTotal ? 1 : 0) + (showBilling ? 1 : 0) + (showConnections ? 1 : 0);
 
@@ -494,29 +531,23 @@ function CompactNodeInfoStrip({
       data-columns={infoTileCount}
       style={{ "--compact-info-columns": infoTileCount } as CSSProperties}
     >
-      <CompactInfoTile
-        label="实时速率"
-        color="var(--progress-cpu)"
-      >
+      <CompactInfoTile label="实时速率">
         <CompactInfoRow
           icon={<ArrowUp size={12} strokeWidth={2.3} />}
           value={upRate.value}
           unit={upRate.unit}
-          color={speedRateColor(upRate.unit)}
+          color={speedRateTextColor(upRate.unit, metricColors)}
         />
         <CompactInfoRow
           icon={<ArrowDown size={12} strokeWidth={2.3} />}
           value={downRate.value}
           unit={downRate.unit}
-          color={speedRateColor(downRate.unit)}
+          color={speedRateTextColor(downRate.unit, metricColors)}
         />
         <CompactTrafficPulse up={trafficTrend.up} down={trafficTrend.down} />
       </CompactInfoTile>
       {showTrafficTotal && (
-        <CompactInfoTile
-          label="累计流量"
-          color="var(--text-primary)"
-        >
+        <CompactInfoTile label="累计流量">
           <CompactInfoRow
             icon={(
               <ArrowUp
@@ -540,10 +571,7 @@ function CompactNodeInfoStrip({
         </CompactInfoTile>
       )}
       {showBilling && (
-        <CompactInfoTile
-          label="费用到期"
-          color="var(--status-success)"
-        >
+        <CompactInfoTile label="费用到期">
           <CompactInfoRow
             icon={<Calendar size={12} strokeWidth={2.1} />}
             value={formatCompactExpire(expire)}
@@ -554,7 +582,7 @@ function CompactNodeInfoStrip({
               icon={<CircleDollarSign size={12} strokeWidth={2.2} />}
               // 后端 price 为空/0/-1 都表示免费，小卡片直接写「免费」而不是留白。
               value={renewalPrice || "免费"}
-              color={renewalPrice ? "var(--status-success)" : "var(--text-tertiary)"}
+              color={renewalPrice ? "var(--text-secondary)" : "var(--text-tertiary)"}
             />
           ) : (
             <CompactInfoRow
@@ -567,12 +595,11 @@ function CompactNodeInfoStrip({
         </CompactInfoTile>
       )}
       {showConnections && (
-        <CompactInfoTile label="连接数" color="var(--connection-color, var(--progress-network))">
+        <CompactInfoTile label="连接数">
           <CompactInfoRow
             icon={<Network size={12} strokeWidth={2.1} />}
             label="TCP"
             value={node.connectionsTcp.toLocaleString()}
-            color="var(--connection-color, var(--progress-network))"
           />
           <CompactInfoRow
             icon={<Network size={12} strokeWidth={2.1} />}
@@ -608,11 +635,22 @@ function CompactTrafficBar({
     ...(trafficHeatSpectrum ? { "--traffic-heat-spectrum": trafficHeatSpectrum } : {}),
   } as CSSProperties;
 
+  const cycle = traffic.cycle;
+  const trafficTitle = [
+    "流量",
+    traffic.typeLabel,
+    traffic.detail,
+    cycle?.summary,
+    uptimeLabel,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
   return (
     <div
       className="compact-node-traffic"
       style={style}
-      title={`流量 · ${traffic.typeLabel} · ${traffic.detail}${uptimeLabel ? ` · ${uptimeLabel}` : ""}`}
+      title={trafficTitle}
     >
       <div className={clsx("compact-node-traffic-body", uptimeLabel && "has-uptime")}>
         {uptimeLabel ? (
@@ -620,6 +658,9 @@ function CompactTrafficBar({
             <span className="compact-node-traffic-label">
               <Database size={12} strokeWidth={2.1} />
               <span>流量</span>
+              {cycle?.compactText && (
+                <span className="compact-node-traffic-cycle">{cycle.compactText}</span>
+              )}
             </span>
             <div className="compact-node-gauge-track" aria-hidden />
             <span className="compact-node-traffic-uptime">{uptimeLabel}</span>
@@ -631,6 +672,9 @@ function CompactTrafficBar({
               <span className="compact-node-traffic-label">
                 <Database size={12} strokeWidth={2.1} />
                 <span>流量</span>
+                {cycle?.compactText && (
+                  <span className="compact-node-traffic-cycle">{cycle.compactText}</span>
+                )}
               </span>
               <span className="compact-node-traffic-value">{traffic.detail}</span>
             </div>
@@ -649,8 +693,6 @@ const CompactNodeHealth = memo(function CompactNodeHealth({
   ping,
   pingBuckets,
   latencyThresholds,
-  latencyColor,
-  lossColor,
   hasRealHomepagePingBinding,
   pingLoading,
   pingError,
@@ -658,8 +700,6 @@ const CompactNodeHealth = memo(function CompactNodeHealth({
   ping: PingOverviewItem;
   pingBuckets: PingOverviewBucket[];
   latencyThresholds: PingLatencyThresholds;
-  latencyColor: string;
-  lossColor: string;
   hasRealHomepagePingBinding: boolean;
   pingLoading: boolean;
   pingError: boolean;
@@ -685,7 +725,6 @@ const CompactNodeHealth = memo(function CompactNodeHealth({
         label="延迟"
         value={ping.lastValue != null ? Math.round(ping.lastValue).toString() : emptyText}
         unit={ping.lastValue != null ? "ms" : undefined}
-        color={latencyColor}
       >
         <HealthBars buckets={pingBuckets} kind="latency" latencyThresholds={latencyThresholds} />
       </CompactHealthItem>
@@ -694,7 +733,6 @@ const CompactNodeHealth = memo(function CompactNodeHealth({
         label="丢包"
         value={ping.loss != null ? ping.loss.toFixed(1) : emptyText}
         unit={ping.loss != null ? "%" : undefined}
-        color={lossColor}
       >
         <HealthBars buckets={pingBuckets} kind="loss" />
       </CompactHealthItem>
@@ -740,8 +778,6 @@ export const CompactNodeCard = memo(function CompactNodeCard({
     downRate,
     isOffline,
     latencyThresholds,
-    latencyColor,
-    lossColor,
     loadFraction,
     hasRealHomepagePingBinding,
     pingLoading,
@@ -803,8 +839,6 @@ export const CompactNodeCard = memo(function CompactNodeCard({
               ping={ping}
               pingBuckets={pingBuckets}
               latencyThresholds={latencyThresholds}
-              latencyColor={latencyColor}
-              lossColor={lossColor}
               hasRealHomepagePingBinding={hasRealHomepagePingBinding}
               pingLoading={pingLoading}
               pingError={pingError}
@@ -857,8 +891,6 @@ export const CompactNodeCard = memo(function CompactNodeCard({
           ping={ping}
           pingBuckets={pingBuckets}
           latencyThresholds={latencyThresholds}
-          latencyColor={latencyColor}
-          lossColor={lossColor}
           hasRealHomepagePingBinding={hasRealHomepagePingBinding}
           pingLoading={pingLoading}
           pingError={pingError}

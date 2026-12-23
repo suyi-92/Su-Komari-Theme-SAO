@@ -373,14 +373,15 @@ export function downsampleAligned(
   perTask: Array<Array<number | null | undefined>>,
   maxPoints: number,
   preservePeaks = false,
-): { times: number[]; perTask: Array<Array<number | null | undefined>> } {
+) {
   const length = times.length;
-  if (length <= maxPoints || maxPoints <= 0) return { times, perTask };
-
   const min = times[0];
-  const max = times[length - 1];
-  const span = max - min;
-  if (!(span > 0)) return { times, perTask };
+  const span = times[length - 1] - min;
+  const bucketByTime = new Map<number, number>();
+  if (length <= maxPoints || maxPoints <= 0 || !(span > 0)) {
+    times.forEach((time, index) => bucketByTime.set(time, index));
+    return { times, perTask, bucketByTime };
+  }
   const bucketDuration = span / maxPoints;
 
   const seriesCount = perTask.length;
@@ -417,9 +418,12 @@ export function downsampleAligned(
   }
 
   const outTimes: number[] = [];
+  let source = 0;
   const outPerTask: Array<Array<number | null | undefined>> = perTask.map(() => []);
   for (let bucket = 0; bucket < maxPoints; bucket += 1) {
     if (timeCount[bucket] === 0) continue; // 跳过没有任何样本的空桶
+    // 输入按时间升序，跳过空桶后再记录最终绘图下标。
+    for (let n = 0; n < timeCount[bucket]; n++) bucketByTime.set(times[source++], outTimes.length);
     outTimes.push(timeSum[bucket] / timeCount[bucket]);
     for (let s = 0; s < seriesCount; s += 1) {
       if (nullCount[s][bucket] > 0) {
@@ -445,7 +449,7 @@ export function downsampleAligned(
     }
   }
 
-  return { times: outTimes, perTask: outPerTask };
+  return { times: outTimes, perTask: outPerTask, bucketByTime };
 }
 
 // 按点数的滑动平均：每个数值点取前后各 floor(window/2) 个点取均值。降采样后各时段点数一致，

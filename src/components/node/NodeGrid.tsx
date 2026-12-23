@@ -8,6 +8,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { Flag } from "@/components/ui/Flag";
+import { TiltedCard } from "@/components/ui/TiltedCard";
 import { OverviewStatCard } from "./OverviewStatCard";
 import { FloatingAssetButton } from "@/components/cost/FloatingAssetButton";
 import { useAuth } from "@/hooks/useAuth";
@@ -25,6 +26,7 @@ import {
   getYesterdayBestDisplayCache,
   setYesterdayBestDisplayCache,
   getYesterdayLeaderboardCache,
+  getMemoryYesterdayLeaderboardResult,
 } from "@/utils/yesterdayBestNode";
 import { sortNodesByWeight } from "@/pages/ThemeManage/components/CarrierLossConfigModal";
 import { YesterdayBestLeaderboardModal } from "./YesterdayBestLeaderboardModal";
@@ -55,7 +57,6 @@ import {
   useTodayTrafficStats,
 } from "@/hooks/useTodayTrafficStats";
 import type { HourlyTrafficBucket } from "@/utils/trafficStats";
-import { HomeSortControl } from "./HomeSortControl";
 import {
   getOverviewRating,
 } from "@/utils/overviewRating";
@@ -65,9 +66,12 @@ import { NodeCard } from "./NodeCard";
 import { NodeLabelTooltip } from "./NodeLabelTooltip";
 import { OverviewTrafficChart } from "./OverviewTrafficChart";
 import { ClusterHeatmap } from "./ClusterHeatmap";
+import { ClusterWorldMap } from "./ClusterWorldMap";
 import { NodeListView } from "./NodeListView";
 import {
   normalizeOverviewCards,
+  normalizeClusterFlipBackMode,
+  isWorldMapClusterMode,
   type NodeViewMode,
   type ClusterOverviewMode,
   type MatrixColorTheme,
@@ -242,10 +246,16 @@ const HomeOverviewCards = memo(function HomeOverviewCards({
   todayTrafficLoading,
   todayTrafficHourly,
   visibleNodes,
+  mapNodes,
   nameByUuid,
-  clusterOverviewMode = "classic",
+  clusterOverviewMode = "nodes",
+  enableClusterFlip = true,
+  clusterFlipBackMode,
+  worldMapTintedModes = [],
+  selectedRegion,
+  onSelectRegion,
   matrixColorTheme = "default",
-  matrixMockFill = false,
+  matrixMockFill = true,
   matrixBootAnimation = true,
   matrixBootEffect = "laser-scan",
   matrixCustomPattern = null,
@@ -276,8 +286,14 @@ const HomeOverviewCards = memo(function HomeOverviewCards({
   todayTrafficLoading: boolean;
   todayTrafficHourly?: HourlyTrafficBucket[] | null;
   visibleNodes: HomeNodeSummary[];
+  mapNodes: HomeNodeSummary[];
   nameByUuid: Map<string, string>;
   clusterOverviewMode?: ClusterOverviewMode;
+  enableClusterFlip?: boolean;
+  clusterFlipBackMode?: ClusterOverviewMode;
+  worldMapTintedModes?: ("dotted" | "outline")[];
+  selectedRegion?: string;
+  onSelectRegion?: (regionCode: string) => void;
   matrixColorTheme?: MatrixColorTheme;
   matrixMockFill?: boolean;
   matrixBootAnimation?: boolean;
@@ -317,6 +333,7 @@ const HomeOverviewCards = memo(function HomeOverviewCards({
   );
 
   const [touchActiveCardId, setTouchActiveCardId] = useState<OverviewCardId | null>(null);
+  const [isClusterFlipped, setIsClusterFlipped] = useState(false);
 
   const activeCardIds = useMemo(() => {
     return normalizeOverviewCards(overviewCards ?? overviewCardOrder);
@@ -355,6 +372,235 @@ const HomeOverviewCards = memo(function HomeOverviewCards({
     );
   };
 
+  const resolvedBackMode = normalizeClusterFlipBackMode(
+    clusterFlipBackMode,
+    clusterOverviewMode,
+  );
+
+  // 趋势大盘面（Classic 模式：在线百分比、节点块/进度条、实时流量趋势图）
+  const renderClassicClusterFace = () => (
+    <div
+      className={`mao-progress-container${enableClusterFlip ? " is-flippable" : ""}`}
+      data-palette={matrixColorTheme || "default"}
+    >
+      <div className="mao-progress-head">
+        <div className="mao-progress-title-wrap">
+          <h3 className="mao-progress-title">
+            <Activity size={17} className="text-(--text-primary)" />
+            <span>集群状态</span>
+          </h3>
+          <p className="mao-progress-subtitle">
+            服务器在线率与实时网络吞吐
+          </p>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap justify-end">
+          <span className={`mao-status-pill ${isAllHealthy ? "is-healthy" : "is-warning"}`}>
+            <span className="mao-status-dot" />
+            {isAllHealthy ? "状态健康" : overview.totalNodes === 0 ? "未连接" : `存在离线 (${overview.offlineNodes})`}
+          </span>
+          {bandwidthRating && (
+            <span
+              className="overview-card-rating is-bandwidth-badge"
+              data-rating-level={bandwidthRating.level}
+              title={`全站实时带宽评级: ${bandwidthRating.label}`}
+            >
+              <span className="mao-status-dot" />
+              {bandwidthRating.label}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* 进度模块 1：服务器在线状态 */}
+      <div className="mao-progress-section">
+        <div className="mao-progress-section-header">
+          <div className="flex items-baseline gap-1.5">
+            <span className="mao-progress-big-num">{onlinePct.toFixed(0)}%</span>
+            <span className="mao-progress-unit-label">在线率</span>
+          </div>
+          <div className="mao-progress-tag-box">
+            <span className="mao-progress-tag-label">离线服务器</span>
+            <span className="mao-progress-tag-val">{overview.offlineNodes} 台</span>
+          </div>
+        </div>
+        {/* 节点展示：达到 51 台时切换为纯无缝一体化进度条，少于 51 台时呈现经典胶囊块 */}
+        {overview.totalNodes >= 51 ? (
+          <div
+            className="mao-seamless-progress"
+            role="progressbar"
+            aria-valuenow={Math.round(onlinePct)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            title={`在线: ${overview.onlineNodes} 台 (${onlinePct.toFixed(1)}%) · 离线: ${overview.offlineNodes} 台`}
+          >
+            <div
+              className="mao-seamless-segment is-online"
+              style={{ width: `${onlinePct}%` }}
+            />
+            {overview.offlineNodes > 0 && (
+              <div
+                className="mao-seamless-segment is-offline"
+                style={{
+                  width: `${(overview.offlineNodes / overview.totalNodes) * 100}%`,
+                }}
+              />
+            )}
+          </div>
+        ) : (
+          <div className="mao-node-blocks" role="presentation">
+            {overview.totalNodes > 0 ? (
+              Array.from({ length: overview.totalNodes }, (_, i) => {
+                const isOnline = i < overview.onlineNodes;
+                const isOffline = i >= overview.totalNodes - overview.offlineNodes;
+                const statusClass = isOnline
+                  ? "is-online"
+                  : isOffline
+                    ? "is-offline"
+                    : "is-unknown";
+                return (
+                  <span
+                    key={i}
+                    className={`mao-node-block ${statusClass}`}
+                    title={`服务器 ${i + 1}: ${isOnline ? "在线" : isOffline ? "离线" : "未知"}`}
+                  />
+                );
+              })
+            ) : (
+              <span className="mao-node-block is-unknown" />
+            )}
+          </div>
+        )}
+        <div className="mao-progress-section-footer">
+          <span>在线 {overview.onlineNodes} 台</span>
+          <span>总计 {overview.totalNodes} 台</span>
+        </div>
+      </div>
+
+      {/* 进度模块 2：实时动态网络曲线图 */}
+      <OverviewTrafficChart
+        netUp={overview.netUp}
+        netDown={overview.netDown}
+        colorTheme={matrixColorTheme}
+      />
+    </div>
+  );
+
+  // 方格矩阵面（Matrix 模式：全节点机架全景热力方格与动态动效）
+  const renderMatrixClusterFace = () => (
+    <div
+      className={`mao-progress-container${enableClusterFlip ? " is-flippable" : ""}`}
+      data-palette={matrixColorTheme || "default"}
+    >
+      <div className="mao-progress-head">
+        <div className="mao-progress-title-wrap">
+          <h3 className="mao-progress-title">
+            <Activity size={17} className="text-(--text-primary)" />
+            <span>集群状态</span>
+          </h3>
+          <p className="mao-progress-subtitle">
+            全节点实时负载与机架全景
+          </p>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap justify-end">
+          <span className={`mao-status-pill ${isAllHealthy ? "is-healthy" : "is-warning"}`}>
+            <span className="mao-status-dot" />
+            {isAllHealthy ? "状态健康" : overview.totalNodes === 0 ? "未连接" : `存在离线 (${overview.offlineNodes})`}
+          </span>
+          {bandwidthRating && (
+            <span
+              className="overview-card-rating is-bandwidth-badge"
+              data-rating-level={bandwidthRating.level}
+              title={`全站实时带宽评级: ${bandwidthRating.label}`}
+            >
+              <span className="mao-status-dot" />
+              {bandwidthRating.label}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* 矩阵布局：整屏呈现服务器机架方格热力矩阵 */}
+      <div className="mao-cluster-body-wrap">
+        <div className="mao-cluster-pane">
+          <ClusterHeatmap
+            nodes={visibleNodes}
+            nameByUuid={nameByUuid}
+            onlinePct={onlinePct}
+            onlineNodes={overview.onlineNodes}
+            offlineNodes={overview.offlineNodes}
+            totalNodes={overview.totalNodes}
+            colorTheme={matrixColorTheme}
+            mockFill={matrixMockFill}
+            bootAnimation={matrixBootAnimation}
+            bootEffect={matrixBootEffect}
+            customPattern={matrixCustomPattern}
+          />
+        </div>
+      </div>
+    </div>
+  );
+
+  // 全球地图面（点状地图 worldmap-dotted / 轮廓地图 worldmap-outline）
+  const renderWorldMapClusterFace = (mapStyle: "dotted" | "outline") => (
+    <div
+      className={`mao-progress-container${enableClusterFlip ? " is-flippable" : ""}`}
+      data-palette={matrixColorTheme || "default"}
+    >
+      <div className="mao-progress-head">
+        <div className="mao-progress-title-wrap">
+          <h3 className="mao-progress-title">
+            <Activity size={17} className="text-(--text-primary)" />
+            <span>集群状态</span>
+          </h3>
+          <p className="mao-progress-subtitle">
+            全球节点地理分布与在线状态
+          </p>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap justify-end">
+          <span className={`mao-status-pill ${isAllHealthy ? "is-healthy" : "is-warning"}`}>
+            <span className="mao-status-dot" />
+            {isAllHealthy ? "状态健康" : overview.totalNodes === 0 ? "未连接" : `存在离线 (${overview.offlineNodes})`}
+          </span>
+          {bandwidthRating && (
+            <span
+              className="overview-card-rating is-bandwidth-badge"
+              data-rating-level={bandwidthRating.level}
+              title={`全站实时带宽评级: ${bandwidthRating.label}`}
+            >
+              <span className="mao-status-dot" />
+              {bandwidthRating.label}
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="mao-cluster-body-wrap">
+        <div className="mao-cluster-pane">
+          <ClusterWorldMap
+            nodes={mapNodes}
+            nameByUuid={nameByUuid}
+            onlinePct={onlinePct}
+            onlineNodes={overview.onlineNodes}
+            offlineNodes={overview.offlineNodes}
+            totalNodes={overview.totalNodes}
+            colorTheme={matrixColorTheme}
+            mapStyle={mapStyle}
+            enableTint={worldMapTintedModes.includes(mapStyle)}
+            selectedRegion={selectedRegion}
+            onSelectRegion={onSelectRegion}
+          />
+        </div>
+      </div>
+    </div>
+  );
+
+  const renderClusterFace = (faceMode: ClusterOverviewMode) => {
+    if (faceMode === "nodes") return renderMatrixClusterFace();
+    if (faceMode === "worldmap-dotted") return renderWorldMapClusterFace("dotted");
+    if (faceMode === "worldmap-outline") return renderWorldMapClusterFace("outline");
+    return renderClassicClusterFace();
+  };
+
   return (
     <section
       className={`mao-dashboard-hero home-overview${dense ? " is-dense" : ""}`}
@@ -387,138 +633,19 @@ const HomeOverviewCards = memo(function HomeOverviewCards({
         </div>
       </div>
 
-      {/* 右侧集群状态区域 */}
+      {/* 右侧集群状态区域（点击空白处 3D 双面平滑翻转） */}
       <div className="mao-hero-side">
-        <div
-          className="mao-progress-container"
-          data-palette={matrixColorTheme || "default"}
+        <TiltedCard
+          isFlipped={enableClusterFlip ? isClusterFlipped : false}
+          onFlipChange={enableClusterFlip ? setIsClusterFlipped : undefined}
+          className="mao-cluster-tilted-card"
+          perspective={1300}
+          backContent={
+            enableClusterFlip ? renderClusterFace(resolvedBackMode) : undefined
+          }
         >
-          <div className="mao-progress-head">
-            <div className="mao-progress-title-wrap">
-              <h3 className="mao-progress-title">
-                <Activity size={17} className="text-(--text-primary)" />
-                <span>集群状态</span>
-              </h3>
-              <p className="mao-progress-subtitle">
-                {clusterOverviewMode === "classic"
-                  ? "服务器在线率与实时网络吞吐"
-                  : "全节点实时负载与机架全景"}
-              </p>
-            </div>
-            <div className="flex items-center gap-2 flex-wrap justify-end">
-              <span className={`mao-status-pill ${isAllHealthy ? "is-healthy" : "is-warning"}`}>
-                <span className="mao-status-dot" />
-                {isAllHealthy ? "状态健康" : overview.totalNodes === 0 ? "未连接" : `存在离线 (${overview.offlineNodes})`}
-              </span>
-              {bandwidthRating && (
-                <span
-                  className="overview-card-rating is-bandwidth-badge"
-                  data-rating-level={bandwidthRating.level}
-                  title={`全站实时带宽评级: ${bandwidthRating.label}`}
-                >
-                  <span className="mao-status-dot" />
-                  {bandwidthRating.label}
-                </span>
-              )}
-            </div>
-          </div>
-
-          {/* 根据集群状态展示设置，分别呈现「经典布局」或「独立全屏版面」 */}
-          {clusterOverviewMode === "classic" ? (
-            <>
-              {/* 进度模块 1：服务器在线状态 */}
-              <div className="mao-progress-section">
-                <div className="mao-progress-section-header">
-                  <div className="flex items-baseline gap-1.5">
-                    <span className="mao-progress-big-num">{onlinePct.toFixed(0)}%</span>
-                    <span className="mao-progress-unit-label">在线率</span>
-                  </div>
-                  <div className="mao-progress-tag-box">
-                    <span className="mao-progress-tag-label">离线服务器</span>
-                    <span className="mao-progress-tag-val">{overview.offlineNodes} 台</span>
-                  </div>
-                </div>
-                {/* 节点展示：达到 51 台时切换为纯无缝一体化进度条，少于 51 台时呈现经典胶囊块 */}
-                {overview.totalNodes >= 51 ? (
-                  <div
-                    className="mao-seamless-progress"
-                    role="progressbar"
-                    aria-valuenow={Math.round(onlinePct)}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    title={`在线: ${overview.onlineNodes} 台 (${onlinePct.toFixed(1)}%) · 离线: ${overview.offlineNodes} 台`}
-                  >
-                    <div
-                      className="mao-seamless-segment is-online"
-                      style={{ width: `${onlinePct}%` }}
-                    />
-                    {overview.offlineNodes > 0 && (
-                      <div
-                        className="mao-seamless-segment is-offline"
-                        style={{
-                          width: `${(overview.offlineNodes / overview.totalNodes) * 100}%`,
-                        }}
-                      />
-                    )}
-                  </div>
-                ) : (
-                  <div className="mao-node-blocks" role="presentation">
-                    {overview.totalNodes > 0 ? (
-                      Array.from({ length: overview.totalNodes }, (_, i) => {
-                        const isOnline = i < overview.onlineNodes;
-                        const isOffline = i >= overview.totalNodes - overview.offlineNodes;
-                        const statusClass = isOnline
-                          ? "is-online"
-                          : isOffline
-                            ? "is-offline"
-                            : "is-unknown";
-                        return (
-                          <span
-                            key={i}
-                            className={`mao-node-block ${statusClass}`}
-                            title={`服务器 ${i + 1}: ${isOnline ? "在线" : isOffline ? "离线" : "未知"}`}
-                          />
-                        );
-                      })
-                    ) : (
-                      <span className="mao-node-block is-unknown" />
-                    )}
-                  </div>
-                )}
-                <div className="mao-progress-section-footer">
-                  <span>在线 {overview.onlineNodes} 台</span>
-                  <span>总计 {overview.totalNodes} 台</span>
-                </div>
-              </div>
-
-              {/* 进度模块 2：实时动态网络曲线图 */}
-              <OverviewTrafficChart
-                netUp={overview.netUp}
-                netDown={overview.netDown}
-                colorTheme={matrixColorTheme}
-              />
-            </>
-          ) : (
-            /* 矩阵布局：整屏呈现服务器机架方格热力矩阵 */
-            <div className="mao-cluster-body-wrap">
-              <div className="mao-cluster-pane">
-                <ClusterHeatmap
-                  nodes={visibleNodes}
-                  nameByUuid={nameByUuid}
-                  onlinePct={onlinePct}
-                  onlineNodes={overview.onlineNodes}
-                  offlineNodes={overview.offlineNodes}
-                  totalNodes={overview.totalNodes}
-                  colorTheme={matrixColorTheme}
-                  mockFill={matrixMockFill}
-                  bootAnimation={matrixBootAnimation}
-                  bootEffect={matrixBootEffect}
-                  customPattern={matrixCustomPattern}
-                />
-              </div>
-            </div>
-          )}
-        </div>
+          {renderClusterFace(clusterOverviewMode)}
+        </TiltedCard>
       </div>
     </section>
   );
@@ -858,7 +985,9 @@ export function NodeGrid() {
   ]);
 
   useEffect(() => {
-    if (yesterdayScore && yesterdayBestDisplay) {
+    if (yesterdayScore && yesterdayBestDisplay && yesterdayScore === getMemoryYesterdayLeaderboardResult(
+      yesterdayCandidateUuids, { scope: yesterdayScope, includeIpv6: yesterdayIncludeIpv6 },
+    )) {
       setYesterdayBestDisplayCache(yesterdayBestDisplay, yesterdayCandidateUuids, yesterdayScope, undefined, yesterdayIncludeIpv6);
     }
   }, [yesterdayScore, yesterdayBestDisplay, yesterdayCandidateUuids, yesterdayScope, yesterdayIncludeIpv6]);
@@ -1060,8 +1189,12 @@ export function NodeGrid() {
     () => getHomeRegionOptions(groupFilteredNodes),
     [groupFilteredNodes],
   );
+  const hasWorldMap = showHomeOverview && (
+    isWorldMapClusterMode(themeSettings.clusterOverviewMode) ||
+    (themeSettings.enableClusterFlip && isWorldMapClusterMode(themeSettings.clusterFlipBackMode))
+  );
   const selectedRegion =
-    themeSettings.showRegionBar && regionOptions.some((option) => option.code === requestedRegion)
+    (themeSettings.showRegionBar || hasWorldMap) && regionOptions.some((option) => option.code === requestedRegion)
       ? requestedRegion
       : HOME_ALL_REGION;
   const filteredNodes = useMemo(
@@ -1141,7 +1274,6 @@ export function NodeGrid() {
   );
   const showGroupTabs =
     themeSettings.isReady && themeSettings.showGroupTabs && groupOptions.length > 0;
-  const showHomeSort = sortEnabled && visibleNodes.length > 1;
   // 地区栏:只有一个地区时筛选无意义,>1 才显示。
   const showRegionBar =
     themeSettings.isReady && themeSettings.showRegionBar && regionOptions.length > 1;
@@ -1196,8 +1328,14 @@ export function NodeGrid() {
           todayTrafficLoading={todayTrafficTotal === null && todayTrafficQuery.isPending}
           todayTrafficHourly={todayTrafficHourly}
           visibleNodes={visibleNodes}
+          mapNodes={groupFilteredNodes}
           nameByUuid={nameByUuid}
           clusterOverviewMode={themeSettings.clusterOverviewMode}
+          enableClusterFlip={themeSettings.enableClusterFlip}
+          clusterFlipBackMode={themeSettings.clusterFlipBackMode}
+          worldMapTintedModes={themeSettings.worldMapTintedModes}
+          selectedRegion={selectedRegion}
+          onSelectRegion={(region) => updateFilters(selectedGroup, region)}
           matrixColorTheme={themeSettings.matrixColorTheme}
           matrixMockFill={themeSettings.matrixMockFill}
           matrixBootAnimation={themeSettings.matrixBootAnimation}
@@ -1263,11 +1401,6 @@ export function NodeGrid() {
                 <Server size={12} className="text-(--text-primary)" />
                 <span>服务器集群</span>
               </div>
-              {showHomeSort && (
-                <div className="mao-section-header-actions">
-                  <HomeSortControl state={sort} />
-                </div>
-              )}
             </div>
             <div className="mao-section-title-wrap">
               <h2 className="mao-section-title">服务器矩阵与实时监控</h2>
@@ -1294,7 +1427,6 @@ export function NodeGrid() {
               onSelectGroup={(group) => updateFilters(group, selectedRegion)}
             />
           )}
-          {!showHomeOverview && showHomeSort && <HomeSortControl state={sort} />}
         </div>
         {showRegionBar && (
           <RegionTabs

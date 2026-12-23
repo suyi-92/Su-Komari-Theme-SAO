@@ -1,8 +1,51 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_PING_LATENCY_THRESHOLDS, normalizeThemeSettings } from "@/utils/themeSettings";
-import { draftFromSettings, draftToThemeSettings } from "@/pages/ThemeManage/utils";
+import { draftFromSettings, draftToThemeSettings, pickManagedThemeSettings } from "@/pages/ThemeManage/utils";
+import {
+  DEFAULT_PING_LATENCY_THRESHOLDS,
+  STATUS_BAR_PRESETS,
+  normalizeThemeSettings,
+  readStoredDarkBrandColor,
+  persistDarkBrandColor,
+} from "@/utils/themeSettings";
 
 describe("normalizeThemeSettings", () => {
+  it("round-trips local settings and migrated map choices with partial preset colors", () => {
+    const settings = normalizeThemeSettings({
+      defaultAppearance: "white", desktopNodeViewMode: "medium", homeSortField: "uptime",
+      showConnections: false, yesterdayBestIncludeIpv6: true, enableSeasonalSnow: true,
+      enableDarkBrandColor: false, enableClusterFlip: true, clusterOverviewMode: "worldmap",
+      worldMapStyle: "outline", clusterFlipBackMode: "worldmap-outline", enableWorldMapTint: true,
+      matrixColorTheme: "eva", metricColors: { memory: "#112233", speedHigh: "#f58d39" },
+      pingLatencyMode: "regional", pingLatencyThresholds: { excellent: 35 },
+      pingLossColors: { medium: "#341234" }, enablePingLossHatch: false,
+      homepageMultiPingTaskIds: [1, 2, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+    });
+    expect(settings).toMatchObject({
+      defaultAppearance: "white", desktopNodeViewMode: "medium", homeSortDirection: "desc",
+      showConnections: false, yesterdayBestIncludeIpv6: true, enableSeasonalSnow: true,
+      enableDarkBrandColor: false, clusterOverviewMode: "worldmap-outline", clusterFlipBackMode: "nodes",
+      worldMapTintedModes: ["dotted", "outline"], pingLossColors: { loss: "#341234" },
+      metricColors: { cpu: "#7c3aed", memory: "#112233", speedHigh: "#f58d39" },
+      pingLatencyMode: "regional", pingLatencyThresholds: { excellent: 35 }, enablePingLossHatch: false,
+      homepageMultiPingTaskIds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    });
+    expect(settings.overviewCards).toHaveLength(6);
+    const saved = draftToThemeSettings(draftFromSettings(settings));
+    expect(pickManagedThemeSettings(normalizeThemeSettings(saved))).toEqual(pickManagedThemeSettings(settings));
+  });
+
+  it("migrates only complete old presets and respects explicit classic colors", () => {
+    expect(normalizeThemeSettings({}).matrixColorTheme).toBe("aurora");
+    expect(normalizeThemeSettings({ matrixColorTheme: "default" }).metricColors.cpu).toBe("#3b82f6");
+    const current = STATUS_BAR_PRESETS.find((p) => p.id === "aurora")!.metricColors;
+    const legacy = { ...current, memory: "#68bb1e", disk: "#4f8f1c", load: "#58a021", swap: "#386c14" };
+    expect(normalizeThemeSettings({ metricColors: legacy }).metricColors).toEqual(current);
+    const custom = { ...legacy, trafficUp: "#010203" };
+    const latency = { excellent: "#b4f475", good: "#82dd2d", moderate: "#5cb022", elevated: "#abcdef", critical: "#234c0e" };
+    expect(normalizeThemeSettings({ metricColors: custom, pingLatencyColors: latency }))
+      .toMatchObject({ metricColors: custom, pingLatencyColors: latency });
+  });
+
   it("defaults server connection counts on and preserves a saved opt-out", () => {
     expect(normalizeThemeSettings({}).showConnections).toBe(true);
     const draft = draftFromSettings(normalizeThemeSettings({ showConnections: false }));
@@ -158,12 +201,89 @@ describe("normalizeThemeSettings", () => {
     ).toEqual(["节点A", "uuid-1", "节点B"]);
   });
 
-  it("normalizes clusterOverviewMode correctly across all valid options", () => {
+  it("normalizes clusterOverviewMode correctly across all 4 cards and legacy values", () => {
     expect(normalizeThemeSettings({ clusterOverviewMode: "classic" }).clusterOverviewMode).toBe("classic");
     expect(normalizeThemeSettings({ clusterOverviewMode: "nodes" }).clusterOverviewMode).toBe("nodes");
+    expect(normalizeThemeSettings({ clusterOverviewMode: "worldmap-dotted" }).clusterOverviewMode).toBe("worldmap-dotted");
+    expect(normalizeThemeSettings({ clusterOverviewMode: "worldmap-outline" }).clusterOverviewMode).toBe("worldmap-outline");
+    expect(normalizeThemeSettings({ clusterOverviewMode: "worldmap" }).clusterOverviewMode).toBe("worldmap-dotted");
+    expect(
+      normalizeThemeSettings({ clusterOverviewMode: "worldmap", worldMapStyle: "outline" })
+        .clusterOverviewMode,
+    ).toBe("worldmap-outline");
     expect(normalizeThemeSettings({ clusterOverviewMode: "traffic" as never }).clusterOverviewMode).toBe("classic");
     expect(normalizeThemeSettings({ clusterOverviewMode: "carousel" as never }).clusterOverviewMode).toBe("nodes");
-    expect(normalizeThemeSettings({ clusterOverviewMode: "invalid" as never }).clusterOverviewMode).toBe("classic");
+    expect(normalizeThemeSettings({ clusterOverviewMode: "invalid" as never }).clusterOverviewMode).toBe("nodes");
+  });
+
+  it("normalizes clusterFlipBackMode and prevents front/back collision", () => {
+    expect(
+      normalizeThemeSettings({ clusterOverviewMode: "nodes", clusterFlipBackMode: "worldmap-dotted" })
+        .clusterFlipBackMode,
+    ).toBe("worldmap-dotted");
+    expect(
+      normalizeThemeSettings({ clusterOverviewMode: "worldmap-dotted", clusterFlipBackMode: "worldmap-outline" })
+        .clusterFlipBackMode,
+    ).toBe("worldmap-outline");
+    expect(
+      normalizeThemeSettings({ clusterOverviewMode: "nodes", clusterFlipBackMode: "worldmap" })
+        .clusterFlipBackMode,
+    ).toBe("worldmap-dotted");
+    expect(
+      normalizeThemeSettings({ clusterOverviewMode: "worldmap-dotted", clusterFlipBackMode: "classic" })
+        .clusterFlipBackMode,
+    ).toBe("classic");
+    // 背面与正面相同时自动回落到不冲突的默认形态
+    expect(
+      normalizeThemeSettings({ clusterOverviewMode: "worldmap-dotted", clusterFlipBackMode: "worldmap-dotted" })
+        .clusterFlipBackMode,
+    ).toBe("nodes");
+    expect(
+      normalizeThemeSettings({ clusterOverviewMode: "nodes", clusterFlipBackMode: "nodes" })
+        .clusterFlipBackMode,
+    ).toBe("classic");
+    expect(
+      normalizeThemeSettings({ clusterOverviewMode: "classic" }).clusterFlipBackMode,
+    ).toBe("nodes");
+  });
+
+  it("normalizes worldMapStyle with dotted as default", () => {
+    expect(normalizeThemeSettings({}).worldMapStyle).toBe("dotted");
+    expect(normalizeThemeSettings({ worldMapStyle: "dotted" }).worldMapStyle).toBe("dotted");
+    expect(normalizeThemeSettings({ worldMapStyle: "outline" }).worldMapStyle).toBe("outline");
+    expect(normalizeThemeSettings({ worldMapStyle: "invalid" as never }).worldMapStyle).toBe("dotted");
+  });
+
+  it("normalizes worldMapTintedModes independently per map card with legacy fallback", () => {
+    expect(normalizeThemeSettings({}).worldMapTintedModes).toEqual([]);
+    expect(normalizeThemeSettings({}).enableWorldMapTint).toBe(false);
+    expect(
+      normalizeThemeSettings({ worldMapTintedModes: ["dotted"] }).worldMapTintedModes,
+    ).toEqual(["dotted"]);
+    expect(
+      normalizeThemeSettings({ worldMapTintedModes: ["outline"] }).worldMapTintedModes,
+    ).toEqual(["outline"]);
+    expect(
+      normalizeThemeSettings({
+        worldMapTintedModes: ["dotted", "dotted", "invalid" as never],
+      }).worldMapTintedModes,
+    ).toEqual(["dotted"]);
+    // 兼容旧版 enableWorldMapTint: true 自动迁移为两张地图均染色
+    expect(normalizeThemeSettings({ enableWorldMapTint: true }).worldMapTintedModes).toEqual([
+      "dotted",
+      "outline",
+    ]);
+    expect(normalizeThemeSettings({ enableWorldMapTint: false }).worldMapTintedModes).toEqual([]);
+    expect(
+      normalizeThemeSettings({ enableWorldMapTint: "yes" as never }).worldMapTintedModes,
+    ).toEqual([]);
+  });
+
+  it("normalizes enableClusterFlip correctly with default true", () => {
+    expect(normalizeThemeSettings({ enableClusterFlip: true }).enableClusterFlip).toBe(true);
+    expect(normalizeThemeSettings({ enableClusterFlip: false }).enableClusterFlip).toBe(false);
+    expect(normalizeThemeSettings({}).enableClusterFlip).toBe(true);
+    expect(normalizeThemeSettings({ enableClusterFlip: undefined }).enableClusterFlip).toBe(true);
   });
 
   it("normalizes serverCardTemplate correctly across classic and layered options", () => {
@@ -177,18 +297,19 @@ describe("normalizeThemeSettings", () => {
     expect(normalizeThemeSettings({ matrixColorTheme: "default" }).matrixColorTheme).toBe("default");
     expect(normalizeThemeSettings({ matrixColorTheme: "eva" }).matrixColorTheme).toBe("eva");
     expect(normalizeThemeSettings({ matrixColorTheme: "divergence" }).matrixColorTheme).toBe("divergence");
-    expect(normalizeThemeSettings({ matrixColorTheme: "cyberpunk" as never }).matrixColorTheme).toBe("eva");
-    expect(normalizeThemeSettings({ matrixColorTheme: "matrix-code" as never }).matrixColorTheme).toBe("eva");
-    expect(normalizeThemeSettings({ matrixColorTheme: "dual-blades" as never }).matrixColorTheme).toBe("eva");
-    expect(normalizeThemeSettings({ matrixColorTheme: "red-comet" as never }).matrixColorTheme).toBe("eva");
-    expect(normalizeThemeSettings({ matrixColorTheme: "invalid" as never }).matrixColorTheme).toBe("eva");
+    expect(normalizeThemeSettings({ matrixColorTheme: "aurora" }).matrixColorTheme).toBe("aurora");
+    expect(normalizeThemeSettings({ matrixColorTheme: "cyberpunk" as never }).matrixColorTheme).toBe("aurora");
+    expect(normalizeThemeSettings({ matrixColorTheme: "matrix-code" as never }).matrixColorTheme).toBe("aurora");
+    expect(normalizeThemeSettings({ matrixColorTheme: "dual-blades" as never }).matrixColorTheme).toBe("aurora");
+    expect(normalizeThemeSettings({ matrixColorTheme: "red-comet" as never }).matrixColorTheme).toBe("aurora");
+    expect(normalizeThemeSettings({ matrixColorTheme: "invalid" as never }).matrixColorTheme).toBe("aurora");
   });
 
   it("normalizes matrixMockFill correctly", () => {
     expect(normalizeThemeSettings({ matrixMockFill: true }).matrixMockFill).toBe(true);
     expect(normalizeThemeSettings({ matrixMockFill: false }).matrixMockFill).toBe(false);
-    expect(normalizeThemeSettings({ matrixMockFill: "yes" as never }).matrixMockFill).toBe(false);
-    expect(normalizeThemeSettings({}).matrixMockFill).toBe(false);
+    expect(normalizeThemeSettings({ matrixMockFill: "yes" as never }).matrixMockFill).toBe(true);
+    expect(normalizeThemeSettings({}).matrixMockFill).toBe(true);
   });
 
   it("normalizes matrixBootAnimation correctly", () => {
@@ -272,7 +393,7 @@ describe("normalizeThemeSettings", () => {
       },
     });
     expect(fallback.pingLatencyThresholds.excellent).toBe(60);
-    expect(fallback.pingLatencyColors.excellent).toBe("#10b981");
+    expect(fallback.pingLatencyColors.excellent).toBe("#82dd2d");
   });
 
   it("normalizes ping loss thresholds and colors correctly", () => {
@@ -291,6 +412,7 @@ describe("normalizeThemeSettings", () => {
     expect(custom.pingLossThresholds).toEqual({ low: 5, medium: 15 });
     expect(custom.pingLossColors).toEqual({
       zero: "#00ff00",
+      loss: "#ffff00",
       low: "#ffff00",
       medium: "#ff8800",
       high: "#ff0000",
@@ -306,7 +428,49 @@ describe("normalizeThemeSettings", () => {
       },
     });
     expect(fallback.pingLossThresholds.low).toBe(3);
-    expect(fallback.pingLossColors.zero).toBe("#10b981");
+    expect(fallback.pingLossColors.zero).toBe("#82dd2d");
+  });
+
+  it("smoothly enables enablePingLossHatch for legacy aurora/divergence upgrades", () => {
+    // 场景 1：老版本用户配置了云雾抹茶（只有旧的 low/high，没有 enablePingLossHatch 和 loss 字段）
+    const legacyAurora = normalizeThemeSettings({
+      matrixColorTheme: "aurora",
+      pingLossColors: {
+        zero: "#82dd2d",
+        low: "#dce5da",
+        medium: "#dce5da",
+        high: "#dce5da",
+      },
+    } as never);
+    expect(legacyAurora.enablePingLossHatch).toBe(true);
+    expect(legacyAurora.pingLossColors.loss).toBe("#dce5da");
+
+    // 场景 2：老版本用户仅保存了 matrixColorTheme: aurora，未定制 pingLossColors
+    const legacyAuroraThemeOnly = normalizeThemeSettings({
+      matrixColorTheme: "aurora",
+    } as never);
+    expect(legacyAuroraThemeOnly.enablePingLossHatch).toBe(true);
+    expect(legacyAuroraThemeOnly.pingLossColors.loss).toBe("#dce5da");
+
+    // 场景 3：老版本用户配置了命运石之门
+    const legacyDivergence = normalizeThemeSettings({
+      matrixColorTheme: "divergence",
+    } as never);
+    expect(legacyDivergence.enablePingLossHatch).toBe(true);
+    expect(legacyDivergence.pingLossColors.loss).toBe("#facc15");
+
+    // 场景 4：经典标准等默认不启用斜纹
+    const legacyClassic = normalizeThemeSettings({
+      matrixColorTheme: "default",
+    } as never);
+    expect(legacyClassic.enablePingLossHatch).toBe(false);
+
+    // 场景 5：用户显式关闭了斜纹，必须尊重用户显式配置
+    const userDisabled = normalizeThemeSettings({
+      matrixColorTheme: "aurora",
+      enablePingLossHatch: false,
+    } as never);
+    expect(userDisabled.enablePingLossHatch).toBe(false);
   });
 
   it("normalizes traffic spectrum colors correctly with presets and fallbacks", () => {
@@ -332,10 +496,10 @@ describe("normalizeThemeSettings", () => {
       },
     });
     expect(fallback.trafficSpectrumColors).toEqual({
-      start: "#10b981",
-      mid: "#eab308",
-      high: "#f97316",
-      end: "#ef4444",
+      start: "#b4f475",
+      mid: "#82dd2d",
+      high: "#4f8f1c",
+      end: "#234c0e",
     });
   });
 
@@ -383,6 +547,20 @@ describe("normalizeThemeSettings", () => {
       "process",
       "cores",
     ]);
+  });
+
+  it("defaults enableDarkBrandColor to true and normalizes false when explicitly set", () => {
+    expect(normalizeThemeSettings({}).enableDarkBrandColor).toBe(true);
+    expect(normalizeThemeSettings(null).enableDarkBrandColor).toBe(true);
+    expect(normalizeThemeSettings({ enableDarkBrandColor: true }).enableDarkBrandColor).toBe(true);
+    expect(normalizeThemeSettings({ enableDarkBrandColor: false }).enableDarkBrandColor).toBe(false);
+  });
+
+  it("reads and persists dark brand color in localStorage", () => {
+    persistDarkBrandColor(false);
+    expect(readStoredDarkBrandColor()).toBe(false);
+    persistDarkBrandColor(true);
+    expect(readStoredDarkBrandColor()).toBe(true);
   });
 });
 

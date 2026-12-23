@@ -887,10 +887,13 @@ let scheduledVisibleKey = "";
 let scheduledBindings: HomepagePingTaskBindings = {};
 let scheduledMultiTaskIds: number[] = [];
 let scheduledSelectionKey = `${stringifyBindings({})}|multi:`;
-let pingRefreshInFlight = false;
 let pingRefreshTimer: number | null = null;
 let pingAbortController: AbortController | null = null;
 let activeConsumers = 0;
+let pingHiddenSince = 0;
+let pingLastCompletedAt = 0;
+let pingResumeListening = false;
+const PING_RESUME_STALE_MS = 15_000;
 // HMR dispose 后置真:阻止 in-flight 请求的 finally 恢复逻辑在旧模块实例上复活轮询。
 let pingPollingDisposed = false;
 const pingListeners = new Map<string, Set<Listener>>();
@@ -976,7 +979,64 @@ function schedulePingRefresh(intervalMs: number) {
   }, intervalMs);
 }
 
+function triggerPingOverviewResumeRefresh(force: boolean) {
+  if (pingPollingDisposed || activeConsumers <= 0 || scheduledVisibleUuids.length === 0) return;
+  const now = Date.now();
+  const awayMs = pingHiddenSince > 0 ? now - pingHiddenSince : 0;
+  pingHiddenSince = 0;
+  const staleMs =
+    pingLastCompletedAt > 0 ? now - pingLastCompletedAt : Number.POSITIVE_INFINITY;
+  const staleThreshold = Math.min(PING_RESUME_STALE_MS, pingOverviewState.intervalMs);
+  if (!force && awayMs < staleThreshold && staleMs < pingOverviewState.intervalMs) {
+    return;
+  }
+  if (pingRefreshTimer != null) {
+    window.clearTimeout(pingRefreshTimer);
+    pingRefreshTimer = null;
+  }
+  pingAbortController?.abort();
+  void refreshPingOverview();
+}
+
+function handlePingOverviewVisibilityChange() {
+  if (typeof document === "undefined") return;
+  if (document.hidden) {
+    if (pingHiddenSince === 0) pingHiddenSince = Date.now();
+    return;
+  }
+  triggerPingOverviewResumeRefresh(false);
+}
+
+function handlePingOverviewPageShow(event: PageTransitionEvent) {
+  if (!event.persisted || (typeof document !== "undefined" && document.hidden)) return;
+  triggerPingOverviewResumeRefresh(true);
+}
+
+function attachPingResumeListeners() {
+  if (pingResumeListening) return;
+  pingResumeListening = true;
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", handlePingOverviewVisibilityChange);
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("pageshow", handlePingOverviewPageShow);
+  }
+}
+
+function detachPingResumeListeners() {
+  if (!pingResumeListening) return;
+  pingResumeListening = false;
+  pingHiddenSince = 0;
+  if (typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", handlePingOverviewVisibilityChange);
+  }
+  if (typeof window !== "undefined") {
+    window.removeEventListener("pageshow", handlePingOverviewPageShow);
+  }
+}
+
 function stopPingPolling() {
+  detachPingResumeListeners();
   if (pingRefreshTimer != null) {
     window.clearTimeout(pingRefreshTimer);
     pingRefreshTimer = null;
@@ -1116,9 +1176,8 @@ function commitPingOverview(
 }
 
 async function refreshPingOverview() {
-  if (pingPollingDisposed || pingRefreshInFlight) return;
-
-  pingRefreshInFlight = true;
+  if (pingPollingDisposed || activeConsumers <= 0 ||
+      (pingAbortController && !pingAbortController.signal.aborted)) return;
   const hasCachedOverview =
     pingOverviewStatus.status === "ready" &&
     (pingOverviewState.singleItems.size > 0 || pingOverviewState.multiLines.size > 0);
@@ -1131,7 +1190,7 @@ async function refreshPingOverview() {
   // 判断当前请求是否仍然有效（没被 stopPingPolling 中止，
   // 且 visible/binding 分配在执行期间没有被改掉）。
   const isCurrent = () =>
-    !signal.aborted &&
+    pingAbortController === controller && !signal.aborted &&
     visibleKey === scheduledVisibleKey &&
     selectionKey === scheduledSelectionKey;
 
@@ -1187,6 +1246,9 @@ async function refreshPingOverview() {
           isRefreshing: false,
         },
       );
+      if (nextStatus === "ready") {
+        pingLastCompletedAt = Date.now();
+      }
       persistPingOverviewCache(next);
       schedulePingRefresh(
         next.successfulTaskIds.length > 0
@@ -1203,19 +1265,7 @@ async function refreshPingOverview() {
       schedulePingRefresh(DEFAULT_PING_REFRESH_INTERVAL);
     }
   } finally {
-    pingRefreshInFlight = false;
     if (pingAbortController === controller) pingAbortController = null;
-    // 只要消费者还想轮询但队列里没有任务，就恢复轮询。这覆盖了执行中途 assignment
-    // 变化（上面那次跑会跳过 commit）以及 abort/重新挂载竞态（如 StrictMode:
-    // mount→stop(abort)→mount），后者里被 abort 的那次不能负责重新调度。成功或失败
-    // 的一次已经设过 timer，所以稳态下这里是 no-op。
-    if (
-      activeConsumers > 0 &&
-      scheduledVisibleUuids.length > 0 &&
-      pingRefreshTimer == null
-    ) {
-      void refreshPingOverview();
-    }
   }
 }
 
@@ -1279,7 +1329,7 @@ function ensurePingOverviewStarted(
   // 和轮询被停止后的恢复。
   if (
     normalizedVisibleUuids.length > 0 &&
-    !pingRefreshInFlight &&
+    !pingAbortController &&
     pingRefreshTimer == null
   ) {
     void refreshPingOverview();
@@ -1352,6 +1402,7 @@ export function useHomepagePingOverview(viewMode: NodeViewMode) {
       prewarmPingOverviewDependencies();
     }
     activeConsumers += 1;
+    attachPingResumeListeners();
     ensurePingOverviewStarted(
       effectiveUuids,
       requestedBindings,

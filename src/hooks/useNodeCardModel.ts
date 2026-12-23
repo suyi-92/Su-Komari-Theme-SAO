@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useFakePingFallback } from "@/hooks/useFakePing";
-import { useHourlyClock, useMinuteClock } from "@/hooks/useClock";
+import { useMinuteClock } from "@/hooks/useClock";
 import { useNodeCardSnapshots } from "@/hooks/useNode";
 import {
   buildPingBuckets,
@@ -22,13 +22,15 @@ import {
   joinDisplayParts,
   parseTags,
 } from "@/utils/format";
-import {
-  resolveCustomLatencyColor,
-  resolveCustomLossColor,
-  trafficUsageColor,
-} from "@/utils/metricTone";
+import { trafficUsageColor } from "@/utils/metricTone";
 import { getPingLatencyProfile, resolvePingLatencyThresholds } from "@/utils/pingLatencyProfiles";
-import { resolveTrafficUsage, trafficTypeLabel, type TrafficDisplay } from "@/utils/traffic";
+import {
+  resolveTrafficCycleDisplay,
+  resolveTrafficUsage,
+  trafficCounters,
+  trafficTypeLabel,
+  type TrafficDisplay,
+} from "@/utils/traffic";
 import { resolveOsInfo } from "@/components/ui/OsLogo";
 import {
   hasHomepagePingTaskBinding,
@@ -64,9 +66,6 @@ export function useNodeCardModel(
     homepageMultiPingTaskIds,
     pingLatencyMode,
     pingLatencyThresholds,
-    pingLatencyColors,
-    pingLossThresholds,
-    pingLossColors,
   } = useThemeSettings();
   const { isPriceVisible } = usePriceVisibility();
   const multiPingConfigured =
@@ -88,7 +87,7 @@ export function useNodeCardModel(
       multiPingConfigured || hasHomepagePingTaskBinding(uuid, homepagePingBindings),
     [homepagePingBindings, multiPingConfigured, uuid],
   );
-  const now = useHourlyClock();
+  const now = useMinuteClock();
   const ping = useFakePingFallback(
     uuid,
     realPing,
@@ -112,7 +111,6 @@ export function useNodeCardModel(
     !multiPingActive,
   );
   // 与 usePingBuckets 同理:窗口按分钟前移,不依赖数据刷新才滑动。
-  const bucketNow = useMinuteClock(multiPingActive);
   const homepagePingLines = useMemo<HomepagePingDisplayLine[]>(() => {
     if (
       !multiPingActive
@@ -147,11 +145,11 @@ export function useNodeCardModel(
           };
       return {
         ...line,
-        buckets: buildPingBuckets(line, pingBucketCount, bucketNow),
+        buckets: buildPingBuckets(line, pingBucketCount, now),
       };
     });
   }, [
-    bucketNow,
+    now,
     homepageMultiPingTaskIds,
     multiPingActive,
     pingBucketCount,
@@ -195,20 +193,9 @@ export function useNodeCardModel(
     () => resolvePingLatencyThresholds(pingLatencyMode, pingLatencyThresholds, getPingLatencyProfile(meta)),
     [meta, pingLatencyMode, pingLatencyThresholds],
   );
-  // ping 派生的颜色只在 ping item 或主题 ping 配置变化时才变。
   const pingModel = useMemo(
     () => ({
       latencyThresholds,
-      latencyColor: resolveCustomLatencyColor(
-        ping.lastValue,
-        latencyThresholds,
-        pingLatencyColors,
-      ),
-      lossColor: resolveCustomLossColor(
-        ping.loss,
-        pingLossThresholds,
-        pingLossColors,
-      ),
       hasRealHomepagePingBinding,
       // 保留旧字段供外部模型消费者兼容；它表示真实配置状态。
       hasHomepagePingBinding: hasRealHomepagePingBinding,
@@ -218,13 +205,9 @@ export function useNodeCardModel(
     }),
     [
       hasRealHomepagePingBinding,
-      ping,
       pingError,
-      pingLatencyColors,
       latencyThresholds,
       pingLoading,
-      pingLossColors,
-      pingLossThresholds,
       shouldRenderPingBars,
     ],
   );
@@ -243,8 +226,7 @@ export function useNodeCardModel(
     const { loadBaseline } = metaModel;
 
     // 流量配额：优先使用 Agent 上报的周期流量（若有），否则兜底使用开机累计流量。
-    const cycleUp = metrics.cycleUp ?? metrics.trafficUp;
-    const cycleDown = metrics.cycleDown ?? metrics.trafficDown;
+    const { up: cycleUp, down: cycleDown } = trafficCounters(metrics);
     const trafficUsage = resolveTrafficUsage(
       meta.traffic_limit_type,
       cycleUp,
@@ -258,12 +240,19 @@ export function useNodeCardModel(
     const trafficColor = trafficUsage.unlimited
       ? "var(--status-success)"
       : trafficUsageColor(trafficUsage.fraction);
+    const trafficCycle = resolveTrafficCycleDisplay({
+      limit: trafficUsage.limit,
+      mode: metrics.trafficCycleMode,
+      cycleStart: metrics.trafficCycleStart,
+      cycleEnd: metrics.trafficCycleEnd,
+    }, now);
     const traffic: TrafficDisplay = {
       fraction: trafficUsage.fraction,
       color: trafficColor,
       remainingLabel: trafficUsage.unlimited ? "∞" : formatBytes(trafficUsage.remaining),
       detail: `${trafficUsedLabel} / ${trafficLimitLabel}`,
       typeLabel: trafficTypeLabel(meta.traffic_limit_type),
+      cycle: trafficCycle,
     };
 
     return {
@@ -287,6 +276,7 @@ export function useNodeCardModel(
     meta,
     metrics,
     metaModel,
+    now,
     pingModel,
     ping,
     pingBuckets,

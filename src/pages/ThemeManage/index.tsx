@@ -203,8 +203,11 @@ export function ThemeManage() {
     resetPingLatency,
     patchPingLossThreshold,
     patchPingLossColor,
+    resetPingLossTier,
     resetPingLoss,
     patchTrafficSpectrumColor,
+    patchMetricColor,
+    resetMetricColors,
     applyStatusBarPreset,
     resetTrafficSpectrum,
     patchMultiPingTask,
@@ -726,7 +729,7 @@ function calculateSimulatedCarrierLoss(
             phase={syncPhase}
             invalid={draftCostRateApiUrlInvalid || draftMultiPingInvalid}
             waiting={draftAwaitingAutoSave}
-            onRetry={() => void handleSave()}
+            onRetry={() => void handleSave().catch(() => {})}
           />
         </div>
       </header>
@@ -799,6 +802,7 @@ function calculateSimulatedCarrierLoss(
               todayTrafficPending={todayTrafficTotal === null && todayTrafficQuery.isPending}
               allNodes={allMeta}
               exchangeRates={premiumRateQuery.data?.rates}
+              applyStatusBarPreset={applyStatusBarPreset}
             />
           )}
 
@@ -812,8 +816,11 @@ function calculateSimulatedCarrierLoss(
               resetPingLatency={resetPingLatency}
               patchPingLossThreshold={patchPingLossThreshold}
               patchPingLossColor={patchPingLossColor}
+              resetPingLossTier={resetPingLossTier}
               resetPingLoss={resetPingLoss}
               patchTrafficSpectrumColor={patchTrafficSpectrumColor}
+              patchMetricColor={patchMetricColor}
+              resetMetricColors={resetMetricColors}
               applyStatusBarPreset={applyStatusBarPreset}
               resetTrafficSpectrum={resetTrafficSpectrum}
               sortedTasks={sortedTasks}

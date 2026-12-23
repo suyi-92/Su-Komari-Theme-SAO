@@ -9,6 +9,10 @@
   .instance-panel,
   .instance-info-group,
   .instance-chart-card,
+  .cluster-glass-card,
+  .cluster-glass-empty,
+  .home-sort-modal,
+  .mao-worldmap-tooltip,
   .access-error-card
 ) {
   background: var(--surface);

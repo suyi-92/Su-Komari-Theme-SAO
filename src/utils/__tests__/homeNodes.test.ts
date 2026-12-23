@@ -3,6 +3,7 @@ import type { HomeNodeSummary } from "@/services/wsStore";
 import {
   filterHomeNodes,
   getHomeGroupOptions,
+  getHomeRegionOptions,
   HOME_ALL_REGION,
   normalizeHomeGroupOrder,
   sortHomeGroupOptions,
@@ -32,6 +33,7 @@ function node(partial: Partial<HomeNodeSummary> & Pick<HomeNodeSummary, "uuid">)
     load1: 0,
     load5: 0,
     load15: 0,
+    uptime: 0,
     ...partial,
   };
 }
@@ -50,6 +52,18 @@ describe("home node helpers", () => {
 });
 
 describe("home node filtering", () => {
+  it("bases region choices on the group before applying the offline filter", () => {
+    const visible = [
+      node({ uuid: "a", region: "JP", group: "east", online: true }),
+      node({ uuid: "b", region: "HK", group: "east", online: false }),
+      node({ uuid: "c", region: "US", group: "west", online: false }),
+    ];
+    const east = visible.filter((item) => item.group === "east");
+    expect(getHomeRegionOptions(east).map(({ code }) => code)).toEqual(["HK", "JP"]);
+    expect(filterHomeNodes(east, "JP", true)).toEqual([]);
+    expect(filterHomeNodes(east, "HK", true)).toEqual([visible[1]]);
+  });
+
   const nodes = [
     node({ uuid: "us-offline", region: "US", online: false }),
     node({ uuid: "us-online", region: "US", online: true }),

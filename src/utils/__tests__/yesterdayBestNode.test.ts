@@ -20,6 +20,7 @@ vi.mock("@/services/api", () => ({
 }));
 
 const scoreNow = new Date(2026, 10, 19, 15).getTime();
+const carrierTasks = ["电信", "联通", "移动"].map((name, i) => PingTaskSchema.parse({ id: i + 1, name }));
 
 function scoreStat(taskId: number, client = "node-a", loss = 0): PingTaskStats {
   return {
@@ -277,6 +278,51 @@ describe("yesterdayBestNode utils", () => {
     expect(getPingOverviewStats).toHaveBeenCalledTimes(2);
     expect(getMemoryYesterdayLeaderboardResult(candidates, options)?.best?.score).toBe(100);
     expect(getMemoryYesterdayLeaderboardResult(candidates, { ...options, includeIpv6: true })?.best?.score).toBe(50);
+  });
+
+  it.each([true, false])("uses a 35-minute-old same-scope board without renewing it (empty=%s)", async (empty) => {
+    vi.mocked(getPublicPingTasks).mockResolvedValue(carrierTasks);
+    vi.mocked(getPingOverviewStats).mockResolvedValueOnce(carrierTasks.map(({ id }) => scoreStat(id)))
+      .mockResolvedValue(empty ? [] : [scoreStat(1)]);
+    const candidates = ["node-a", "node-b"];
+    const healthy = await calculateYesterdayBestLeaderboard(candidates, { now: scoreNow });
+    expect(healthy.best?.isQualified).toBe(true);
+    const saved = { ...store };
+    clearYesterdayBestDisplayCache();
+    Object.assign(store, saved);
+    const now = scoreNow + 35 * 60_000;
+    const fallback = await calculateYesterdayBestLeaderboard(candidates, { now });
+    expect(fallback).toEqual(healthy);
+    expect(store).toEqual(saved);
+    expect(getMemoryYesterdayLeaderboardResult(candidates, { now })).toBeUndefined();
+    expect(getYesterdayLeaderboardCache("tri", now, false, candidates)).toBeNull();
+    expect((await calculateYesterdayBestLeaderboard([...candidates].reverse(), { now })).best).toBeNull();
+    expect((await calculateYesterdayBestLeaderboard(candidates, { now, includeIpv6: true })).best).toBeNull();
+    expect((await calculateYesterdayBestLeaderboard(candidates, { now, tasksOverride: [1] })).best).toBeNull();
+  });
+
+  it("uses the current single-carrier task list without resurrecting deleted tasks", async () => {
+    vi.mocked(getPublicPingTasks).mockResolvedValueOnce(carrierTasks).mockResolvedValueOnce(carrierTasks.slice(1));
+    vi.mocked(getPingOverviewStats).mockResolvedValue([scoreStat(1)]);
+    const run = (now: number) => calculateYesterdayBestLeaderboard(["node-a"], { scope: "ct", now });
+    expect((await run(scoreNow)).best?.isQualified).toBe(true);
+    expect((await run(scoreNow + 35 * 60_000)).leaderboard).toEqual([]);
+    expect(getPingOverviewStats).toHaveBeenCalledTimes(1);
+  });
+
+  it("prevents an older selection from replacing a newer completed board", async () => {
+    vi.mocked(getPublicPingTasks).mockResolvedValue(carrierTasks);
+    let finish!: (items: PingTaskStats[]) => void;
+    const slow = new Promise<PingTaskStats[]>((resolve) => { finish = resolve; });
+    vi.mocked(getPingOverviewStats).mockImplementation((_h, _ids, opts) =>
+      opts?.entityIds?.[0] === "node-a" ? slow : Promise.resolve([scoreStat(1, "node-b")]));
+    const options = { scope: "ct" as const, now: scoreNow };
+    const first = calculateYesterdayBestLeaderboard(["node-a"], options);
+    const latest = await calculateYesterdayBestLeaderboard(["node-b"], options);
+    finish([scoreStat(1)]);
+    await first;
+    expect(getMemoryYesterdayLeaderboardResult(["node-b"], options)).toBe(latest);
+    expect(getYesterdayLeaderboardCache("ct", scoreNow, false, ["node-b"])).toEqual(latest.leaderboard);
   });
 
   it("safely ignores malformed or corrupt cache without crashing", () => {

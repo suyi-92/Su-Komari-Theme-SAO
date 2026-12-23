@@ -340,6 +340,7 @@ export function setYesterdayBestDisplayCache(
 export function clearYesterdayBestDisplayCache(scope?: YesterdayBestScope): void {
   memoryBestCache.clear();
   inflightRequests.clear();
+  latestRequests.clear();
 
   if (typeof window === "undefined" || !window.localStorage) return;
   try {
@@ -365,6 +366,7 @@ export function getYesterdayLeaderboardCache(
   maybeNow = Date.now(),
   includeIpv6 = false,
   candidateUuids?: string[],
+  allowStale = false,
 ): YesterdayLeaderboardItem[] | null {
   if (typeof window === "undefined" || !window.localStorage) return null;
   try {
@@ -378,7 +380,7 @@ export function getYesterdayLeaderboardCache(
       parsed &&
       parsed.date === todayDateStr &&
       typeof parsed.timestamp === "number" &&
-      now - parsed.timestamp < CACHE_TTL_MS &&
+      now >= parsed.timestamp && (allowStale || now - parsed.timestamp < CACHE_TTL_MS) &&
       Array.isArray(parsed.leaderboard) &&
       (candidateUuids === undefined || parsed.candidateKey === getCandidateKey(candidateUuids))
     ) {
@@ -436,6 +438,7 @@ const memoryBestCache = new Map<string, {
   result: YesterdayLeaderboardResult;
 }>();
 const inflightRequests = new Map<string, Promise<YesterdayLeaderboardResult>>();
+const latestRequests = new Map<string, Promise<YesterdayLeaderboardResult>>();
 
 export function getMemoryYesterdayLeaderboardResult(
   candidateUuids: string[],
@@ -504,9 +507,10 @@ export async function calculateYesterdayBestLeaderboard(
   const inflight = inflightRequests.get(inflightKey);
   if (inflight) return inflight;
 
-  const promise = (async () => {
+  let noMatchingTasks = false;
+  const calculate = async (): Promise<YesterdayLeaderboardResult> => {
     // 1. 获取任务列表并识别运营商，根据 scope 筛选出合规的任务集合
-    let publicTasks: PingTask[] = [];
+    let publicTasks: PingTask[] | undefined;
     try {
       publicTasks = await getPublicPingTasks({ signal: options?.signal });
     } catch (error) {
@@ -517,8 +521,8 @@ export async function calculateYesterdayBestLeaderboard(
     const excludedTaskIds = new Set<number>();
     const targetTaskSet = new Set<number>();
 
-    for (const t of publicTasks) {
-      if (!Number.isInteger(t.id) || t.id <= 0) continue;
+    for (const t of publicTasks ?? []) {
+      if (!Number.isSafeInteger(t.id) || t.id <= 0) continue;
       // 兼容 CTv6、CUIPv6 等紧凑命名，同时保留运营商缩写的单词边界。
       const name = t.name.replace(/\b(ct|cu|cm)(?=(?:ip[-_ ]?v?|v)[46](?![a-z0-9]))/gi, "$1-");
       if (!includeIpv6 && detectPingTaskFamily(t, name) === 6) {
@@ -533,8 +537,9 @@ export async function calculateYesterdayBestLeaderboard(
     }
 
     const allowedTaskSet = options?.tasksOverride?.length
-      ? new Set(options.tasksOverride.filter((id) => Number.isInteger(id) && id > 0 && !excludedTaskIds.has(id)))
+      ? new Set(options.tasksOverride.filter((id) => Number.isSafeInteger(id) && id > 0 && !excludedTaskIds.has(id)))
       : targetTaskSet;
+    noMatchingTasks = publicTasks !== undefined && allowedTaskSet.size === 0;
 
     // 2. 直接单次请求近 24 小时饱满统计数据 (hours: 24)
     // 探针后端物理保留 24 小时时序，直接获取饱满的 1440 个采样点（~7KB 极速加载）
@@ -726,18 +731,32 @@ export async function calculateYesterdayBestLeaderboard(
     const bestNode = leaderboard.find((item) => item.isQualified) || null;
 
     return { best: bestNode, leaderboard };
-  })();
+  };
 
-  inflightRequests.set(inflightKey, promise);
-
-  try {
-    const result = await promise;
-    if (!hasTaskOverride && !options?.signal?.aborted && inflightRequests.get(inflightKey) === promise) {
+  const promise = calculate().then((result) => {
+    if (hasTaskOverride || options?.signal?.aborted || noMatchingTasks) return result;
+    const degraded = !result.leaderboard.length || (scope === "tri" &&
+      result.leaderboard.every((row) => !row.isQualified && (row.missingCarriers?.length ?? 0) >= 2));
+    if (degraded) {
+      const memory = memoryBestCache.get(selectionKey);
+      if (memory?.requestKey === requestKey && memory.result.best) return memory.result;
+      const leaderboard = getYesterdayLeaderboardCache(scope, now, includeIpv6, candidateUuids, true);
+      const best = leaderboard?.find((row) => row.isQualified);
+      return best && leaderboard ? { best, leaderboard } : result;
+    }
+    if (latestRequests.get(selectionKey) === promise) {
       memoryBestCache.set(selectionKey, { requestKey, timestamp: now, result });
       setYesterdayLeaderboardCache(result.leaderboard, scope, now, includeIpv6, candidateUuids);
     }
     return result;
+  });
+  inflightRequests.set(inflightKey, promise);
+  if (!hasTaskOverride) latestRequests.set(selectionKey, promise);
+
+  try {
+    return await promise;
   } finally {
+    if (latestRequests.get(selectionKey) === promise) latestRequests.delete(selectionKey);
     if (inflightRequests.get(inflightKey) === promise) {
       inflightRequests.delete(inflightKey);
     }

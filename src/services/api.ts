@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { THEME_NAME } from "@/utils/themeIdentity";
+import { parseTaskId } from "@/utils/pingTasks";
 import { getRpc2Client, RpcResponseError } from "@/services/rpc2Client";
 import { HttpRequestError, isAccessDeniedError } from "@/services/requestErrors";
 import {
@@ -489,11 +490,10 @@ function restorePublicPingTasksFromStorage(): { tasks: PingTask[]; savedAt: numb
   try {
     const raw = window.localStorage.getItem(PUBLIC_PING_TASKS_STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (parsed && Array.isArray(parsed.tasks) && parsed.tasks.length > 0) {
-      if (typeof parsed.savedAt === "number" && Date.now() - parsed.savedAt < 86_400_000) {
-        return { tasks: parsed.tasks, savedAt: parsed.savedAt };
-      }
+    const parsed = z.object({ tasks: z.array(PingTaskSchema), savedAt: z.number() }).safeParse(JSON.parse(raw));
+    if (parsed.success) {
+      const age = Date.now() - parsed.data.savedAt;
+      if (age >= 0 && age < 86_400_000) return parsed.data;
     }
   } catch {}
   return null;
@@ -501,8 +501,8 @@ function restorePublicPingTasksFromStorage(): { tasks: PingTask[]; savedAt: numb
 
 const restoredPublicTasks = restorePublicPingTasksFromStorage();
 let publicPingTasksCache: PingTask[] | null = restoredPublicTasks?.tasks ?? null;
-// 设为 0 确保页面挂载时一定会异步向后端拉取最新任务列表进行校验与更新（SWR 模式）
-let publicPingTasksCachedAt = 0;
+let publicPingTasksSavedAt = restoredPublicTasks?.savedAt ?? 0;
+let publicPingTasksCachedAt = -Infinity;
 let publicPingTasksRequest: Promise<PingTask[]> | null = null;
 
 // 降级链全程静默会让「长期走兼容路径」与「一切正常」无法区分,每类降级警告一次。
@@ -638,6 +638,40 @@ async function queryPingMetricStatsPayload(
 ): Promise<z.output<typeof PingMetricStatsResponseSchema> | null> {
   const deadline = requestDeadline(options?.timeout);
 
+  if (typeof window !== "undefined" && !options?.signal?.aborted) {
+    const early = (window as Window & {
+      __EARLY_DATA__?: {
+        yesterday_ping?: { hours: number; taskIds: number[]; max_points?: number; promise: Promise<unknown> } | null;
+      };
+    }).__EARLY_DATA__;
+    const ping = early?.yesterday_ping;
+    const ids = params.task_ids;
+    if (early && ping?.hours === 24 && params.hours === 24 &&
+        params.max_points === OVERVIEW_METRIC_MAX_POINTS &&
+        (ping.max_points === undefined || ping.max_points === params.max_points) &&
+        params.task_id == null && Array.isArray(ids) && ids.length > 0 &&
+        Array.isArray(ping.taskIds) && ids.every((id) => ping.taskIds.includes(id)) && ping.promise) {
+      early.yesterday_ping = null;
+      try {
+        const json = await waitForSharedRequest(ping.promise, options?.signal, remainingRequestTimeout(deadline));
+        options?.signal?.throwIfAborted();
+        const parsed = z.object({ result: z.object({ stats: z.array(PingMetricStatSchema) }) }).safeParse(json);
+        if (parsed.success) {
+          const entities = Array.isArray(params.entity_ids) && params.entity_ids.length
+            ? new Set(params.entity_ids) : null;
+          pingMetricStatsApiAvailable = true;
+          return {
+            stats: parsed.data.result.stats.filter((item) =>
+              ids.includes(parseTaskId(String(item.task_id))) && (!entities || entities.has(item.entity_id))
+            ),
+          };
+        }
+      } catch (error) {
+        if (options?.signal?.aborted) throw error;
+      }
+    }
+  }
+
   const metricQueryAvailable = await waitForMetricQueryCapability({
     signal: options?.signal,
     timeout: remainingRequestTimeout(deadline),
@@ -763,21 +797,20 @@ function loadPublicPingTasks() {
     z.array(PingTaskSchema),
   )
     .then((tasks) => {
-      const parsed = tasks as PingTask[];
-      if (parsed.length > 0) {
-        publicPingTasksCache = parsed;
-        publicPingTasksCachedAt = Date.now();
-        try {
-          window.localStorage.setItem(
-            PUBLIC_PING_TASKS_STORAGE_KEY,
-            JSON.stringify({ savedAt: Date.now(), tasks: parsed }),
-          );
-        } catch {}
-      } else {
-        publicPingTasksCache = null;
-        publicPingTasksCachedAt = 0;
-      }
-      return parsed;
+      publicPingTasksCache = tasks as PingTask[];
+      publicPingTasksSavedAt = publicPingTasksCachedAt = Date.now();
+      try {
+        window.localStorage.setItem(
+          PUBLIC_PING_TASKS_STORAGE_KEY,
+          JSON.stringify({ savedAt: publicPingTasksSavedAt, tasks }),
+        );
+      } catch {}
+      return publicPingTasksCache;
+    })
+    .catch((err) => {
+      const cached = getCachedPublicPingTasks();
+      if (cached) return cached;
+      throw err;
     })
     .finally(() => {
       publicPingTasksRequest = null;
@@ -795,7 +828,8 @@ export function getPublicPingTasks(options?: ApiCallOptions): Promise<PingTask[]
 }
 
 export function getCachedPublicPingTasks(): PingTask[] | null {
-  return publicPingTasksCache;
+  const age = Date.now() - publicPingTasksSavedAt;
+  return age >= 0 && age < 86_400_000 ? publicPingTasksCache : null;
 }
 
 export function prewarmPingOverviewDependencies() {
@@ -808,8 +842,8 @@ function normalizePingMetricStats(
 ): PingTaskStats[] {
   const out: PingTaskStats[] = [];
   for (const item of payload.stats) {
-    const taskId = Number(item.task_id);
-    if (!Number.isInteger(taskId) || taskId <= 0 || !item.entity_id) continue;
+    const taskId = parseTaskId(String(item.task_id));
+    if (taskId == null || !item.entity_id) continue;
     out.push({
       client: item.entity_id,
       taskId,
@@ -1010,7 +1044,7 @@ async function getPingMetricData({
       if (isAccessDeniedError(error)) throw error;
       warnDegradedOnce("public-ping-tasks", "公开 Ping 任务列表获取失败,任务名将按 records 推导");
       return null;
-    }) : Promise.resolve(publicPingTasksCache),
+    }) : Promise.resolve(getCachedPublicPingTasks()),
   ]);
   let series: PingMetricSeries[] = metricPayload.series.map((item) => ({
     metricKey: item.metric_key,
@@ -1394,7 +1428,7 @@ export async function getPingOverviewStats(
   options?: ApiCallOptions & { entityIds?: string[] },
 ): Promise<PingTaskStats[]> {
   const normalizedTaskIds = Array.from(
-    new Set(taskIds.filter((taskId) => Number.isInteger(taskId) && taskId > 0)),
+    new Set(taskIds.filter((taskId) => Number.isSafeInteger(taskId) && taskId > 0)),
   ).sort((left, right) => left - right);
   if (normalizedTaskIds.length === 0) return [];
 

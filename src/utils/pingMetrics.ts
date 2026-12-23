@@ -1,4 +1,5 @@
 import type { PingRecord, PingTask, PingTaskStats } from "@/types/komari";
+import { parseTaskId } from "@/utils/pingTasks";
 
 export const PING_LATENCY_METRIC = "ping.latency_ms";
 export const PING_LOSS_METRIC = "ping.loss";
@@ -15,11 +16,6 @@ export interface PingMetricSeries {
   tags: Record<string, string>;
   intervalSeconds?: number;
   points: PingMetricPoint[];
-}
-
-function parseTaskId(tags: Record<string, string>) {
-  const parsed = Number.parseInt(tags.task_id ?? "", 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
 function seriesKey(client: string, taskId: number) {
@@ -41,6 +37,59 @@ export function resolvePingSampleCounts(
         ? total
         : 0;
   return { total, lost, valid: total - lost };
+}
+
+export interface PingLossSample {
+  time: number;
+  lost: number;
+  total: number;
+}
+
+/** 将原始丢包样本按样本数加权归并到图表降采样后的时间格上。 */
+export function bucketPingLoss(
+  samples: PingLossSample[],
+  { times: targetTimes, bucketByTime }: { times: number[]; bucketByTime: ReadonlyMap<number, number> },
+): Array<number | null> {
+  const out = new Array<number | null>(targetTimes.length).fill(null);
+  if (targetTimes.length === 0 || samples.length === 0) return out;
+
+  const lost = new Array<number>(targetTimes.length).fill(0);
+  const total = new Array<number>(targetTimes.length).fill(0);
+
+  for (const sample of samples) {
+    if (!Number.isFinite(sample.time) || sample.total <= 0) continue;
+    const index = bucketByTime.get(sample.time);
+    if (index == null) continue;
+    lost[index] += sample.lost;
+    total[index] += sample.total;
+  }
+
+  for (let index = 0; index < targetTimes.length; index += 1) {
+    if (total[index] > 0) {
+      out[index] = Math.min(100, Math.max(0, (lost[index] / total[index]) * 100));
+    }
+  }
+  return out;
+}
+
+/** 丢包百分比：不足 1% 保留一位小数，其余取整。 */
+export function formatPingLoss(pct: number) {
+  return pct > 0 && pct < 1 ? `${pct.toFixed(1)}%` : `${Math.round(pct)}%`;
+}
+
+/** 详情页 Ping tooltip 单行显示文案：同时呈现丢包率与延迟。 */
+export function formatPingTooltipValue(
+  latencyMs: number | null,
+  lossPct: number | null,
+): string {
+  const isTimeout = latencyMs != null && latencyMs < 0;
+  const hasLoss = lossPct != null && lossPct > 0;
+  if (isTimeout) {
+    return hasLoss ? `超时 (${formatPingLoss(lossPct)} 丢包)` : "超时";
+  }
+  if (latencyMs == null) return hasLoss ? `丢包 ${formatPingLoss(lossPct)}` : "—";
+  const latency = `${latencyMs.toFixed(1)} ms`;
+  return hasLoss ? `丢包 ${formatPingLoss(lossPct)} · ${latency}` : latency;
 }
 
 function pointTimeKey(time: string) {
@@ -73,7 +122,7 @@ export function mergePingMetricSeries(series: PingMetricSeries[]): PingRecord[] 
   const lossSeries = new Map<string, PingMetricSeries>();
   for (const item of series) {
     if (item.metricKey !== PING_LOSS_METRIC) continue;
-    const taskId = parseTaskId(item.tags);
+    const taskId = parseTaskId(item.tags.task_id ?? "");
     if (taskId == null || !item.client) continue;
     lossSeries.set(seriesKey(item.client, taskId), item);
   }
@@ -81,7 +130,7 @@ export function mergePingMetricSeries(series: PingMetricSeries[]): PingRecord[] 
   const records: PingRecord[] = [];
   for (const latency of series) {
     if (latency.metricKey !== PING_LATENCY_METRIC) continue;
-    const taskId = parseTaskId(latency.tags);
+    const taskId = parseTaskId(latency.tags.task_id ?? "");
     if (taskId == null || !latency.client) continue;
 
     const matchingLoss = lossSeries.get(seriesKey(latency.client, taskId));

@@ -6,9 +6,11 @@ vi.mock("@/services/rpc2Client", () => ({
   getRpc2Client: () => ({ call: rpcCallMock }),
 }));
 
-import { getMe, getNodes, getPingOverviewStats, getPublic } from "@/services/api";
+import { getMe, getNodes, getPingOverviewStats, getPublic, getPublicPingTasks } from "@/services/api";
 
-type EarlyDataMap = Record<string, Promise<unknown> | null>;
+type EarlyDataMap = Record<string, Promise<unknown> | null |
+  { startMs: number; promise: Promise<unknown> } |
+  { hours: number; taskIds: number[]; max_points?: number; promise: Promise<unknown> }>;
 function getEarlyWindow(): { __EARLY_DATA__?: EarlyDataMap } {
   return window as unknown as { __EARLY_DATA__?: EarlyDataMap };
 }
@@ -21,8 +23,65 @@ describe("Early Data prefetch consumption", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     rpcCallMock.mockReset();
+  });
+
+  it("accepts a covered subset once and rejects malformed ids or unrelated entities", async () => {
+    const stats = [
+      { entity_id: "a", task_id: "42" }, { entity_id: "a", task_id: "42x" },
+      { entity_id: "a", task_id: "4.2e1" }, { entity_id: "a", task_id: null },
+      { entity_id: "a", task_id: 9 }, { entity_id: "b", task_id: 42 },
+    ];
+    getEarlyWindow().__EARLY_DATA__ = {
+      yesterday_ping: { hours: 24, taskIds: [42, 9], promise: Promise.resolve({ result: { stats } }) },
+    };
+    const result = await getPingOverviewStats(24, [42], { entityIds: ["a"] });
+    expect(result.map((row) => [row.client, row.taskId])).toEqual([["a", 42]]);
+    expect(rpcCallMock).not.toHaveBeenCalled();
+    rpcCallMock.mockResolvedValue({ stats: [] });
+    expect(await getPingOverviewStats(24, [42])).toEqual([]);
+    expect(rpcCallMock).toHaveBeenCalled();
+  });
+
+  it("falls back to RPC when coverage, point budget or payload is wrong", async () => {
+    rpcCallMock.mockResolvedValue({ stats: [{ entity_id: "rpc", task_id: 4 }] });
+    for (const early of [
+      { taskIds: [2], promise: Promise.resolve({ result: { stats: [] } }) },
+      { taskIds: [4], max_points: 12, promise: Promise.resolve({ result: { stats: [] } }) },
+      { taskIds: [4], promise: Promise.resolve({ result: {} }) },
+    ]) {
+      getEarlyWindow().__EARLY_DATA__ = { yesterday_ping: { hours: 24, ...early } };
+      expect(await getPingOverviewStats(24, [4])).toMatchObject([{ client: "rpc" }]);
+    }
+  });
+
+  it("validates stored tasks before restoring them for fallback", async () => {
+    const getItem = vi.fn();
+    vi.stubGlobal("window", { localStorage: { getItem } });
+    for (const id of ["invalid", 7]) {
+      vi.resetModules();
+      getItem.mockReturnValue(JSON.stringify({ savedAt: Date.now(), tasks: [{ id }] }));
+      const { getCachedPublicPingTasks } = await import("@/services/api");
+      if (id === 7) expect(getCachedPublicPingTasks()).toMatchObject([{ id, interval: 60, target: "" }]);
+      else expect(getCachedPublicPingTasks()).toBeNull();
+    }
+  });
+
+  it("accepts fewer tasks and deletions, with a bounded fallback on failures", async () => {
+    vi.useFakeTimers();
+    rpcCallMock.mockResolvedValueOnce([{ id: 1 }, { id: 2 }]).mockResolvedValueOnce([{ id: 2 }])
+      .mockRejectedValueOnce(new Error("offline")).mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce([]);
+    expect(await getPublicPingTasks()).toHaveLength(2);
+    vi.advanceTimersByTime(61_000);
+    expect(await getPublicPingTasks()).toMatchObject([{ id: 2 }]);
+    vi.advanceTimersByTime(61_000);
+    expect(await getPublicPingTasks()).toMatchObject([{ id: 2 }]);
+    vi.advanceTimersByTime(86_400_000 - 61_000);
+    await expect(getPublicPingTasks()).rejects.toThrow();
+    expect(await getPublicPingTasks()).toEqual([]);
   });
 
   it("consumes early public config without initiating a new fetch roundtrip", async () => {
@@ -140,7 +199,7 @@ describe("Early Data prefetch consumption", () => {
             ],
           },
         }),
-      } as unknown as Promise<unknown>,
+      },
     };
 
     const { getTodayTrafficMetrics } = await import("@/services/api");
@@ -164,7 +223,7 @@ describe("Early Data prefetch consumption", () => {
             series: [],
           },
         }),
-      } as unknown as Promise<unknown>,
+      },
     };
 
     rpcCallMock.mockResolvedValueOnce({
@@ -189,5 +248,64 @@ describe("Early Data prefetch consumption", () => {
       }),
       expect.anything(),
     );
+  });
+
+  it("does not consume early yesterday_ping (24h) when homepage requests 1h ping overview stats", async () => {
+    getEarlyWindow().__EARLY_DATA__ = {
+      yesterday_ping: {
+        hours: 24,
+        taskIds: [1, 2, 3],
+        promise: Promise.resolve({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            stats: [
+              {
+                entity_id: "node-1",
+                task_id: 1,
+                name: "电信",
+                total: 1000,
+                valid: 943,
+                loss: 5.7,
+                latest: 159,
+              },
+            ],
+          },
+        }),
+      },
+    };
+
+    rpcCallMock.mockImplementation(async (method: string) => {
+      if (method === "public:getPingMetricStats") {
+        return {
+          stats: [
+            {
+              entity_id: "node-1",
+              task_id: 1,
+              name: "电信",
+              total: 60,
+              valid: 60,
+              loss: 0,
+              latest: 156,
+            },
+          ],
+        };
+      }
+      return { series: [] };
+    });
+
+    const { getPingOverviewStats } = await import("@/services/api");
+    const oneHourStats = await getPingOverviewStats(1, [1, 2, 3], { entityIds: ["node-1"] });
+    expect(oneHourStats).toHaveLength(1);
+    expect(oneHourStats[0].loss).toBe(0);
+    // 24h 预加载数据必须保留给真正的 24h 查询消费
+    expect(getEarlyWindow().__EARLY_DATA__?.yesterday_ping).not.toBeNull();
+
+    rpcCallMock.mockClear();
+    const twentyFourHourStats = await getPingOverviewStats(24, [1, 2], { entityIds: ["node-1"] });
+    expect(twentyFourHourStats).toHaveLength(1);
+    expect(twentyFourHourStats[0].loss).toBe(5.7);
+    expect(getEarlyWindow().__EARLY_DATA__?.yesterday_ping).toBeNull();
+    expect(rpcCallMock).not.toHaveBeenCalled();
   });
 });

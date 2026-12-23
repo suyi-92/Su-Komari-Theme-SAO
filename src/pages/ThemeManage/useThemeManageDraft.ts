@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
 import type { PublicConfig } from "@/types/komari";
 import type {
+  MetricColorKey,
   NodeInfo,
   PingLatencyColors,
   PingLatencyThresholds,
@@ -12,15 +12,19 @@ import type {
   TrafficSpectrumColors,
 } from "@/types/komari";
 import {
+  DEFAULT_CARD_METRIC_COLORS,
   DEFAULT_PING_LATENCY_COLORS,
   DEFAULT_PING_LATENCY_THRESHOLDS,
   DEFAULT_PING_LOSS_COLORS,
   DEFAULT_PING_LOSS_THRESHOLDS,
   DEFAULT_TRAFFIC_SPECTRUM_COLORS,
+  isValidHexColor,
   normalizeThemeSettings,
+  STATUS_BAR_PRESETS,
   type ResolvedThemeSettings,
   type StatusBarPreset,
 } from "@/utils/themeSettings";
+import { applyMetricColors } from "@/hooks/useMetricColors";
 import {
   calculateCostPremiumAmount,
   calculateCostPremiumBasisAt,
@@ -50,6 +54,29 @@ import {
   pickManagedThemeSettings,
 } from "./utils";
 
+export function createDraftSaver() {
+  let tail = Promise.resolve();
+  return (config: PublicConfig, settings: ThemeSettings, isCurrent: () => boolean) => {
+    const job = tail.then(async () => {
+      const confirmed = queryClient.getQueryData<PublicConfig>(["public"]) ?? config;
+      const nextSettings = { ...confirmed.theme_settings, ...settings };
+      try {
+        await saveThemeSettings(config.theme, nextSettings);
+      } catch (error) {
+        if (isCurrent()) applyMetricColors(normalizeThemeSettings(confirmed.theme_settings).metricColors);
+        throw error;
+      }
+      writeCachedThemeSettings(nextSettings);
+      queryClient.setQueryData<PublicConfig>(["public"], (old) => ({
+        ...(old ?? confirmed),
+        theme_settings: nextSettings,
+      }));
+    });
+    tail = job.catch(() => {});
+    return job;
+  };
+}
+
 export function useThemeManageDraft({
   config,
   allMeta,
@@ -65,25 +92,10 @@ export function useThemeManageDraft({
   now: number;
   sortedTasks: PingTask[];
 }) {
-  const [searchParams] = useSearchParams();
-
-  const sourceThemeSettings = useMemo(() => {
-    const raw = config?.theme_settings ?? readCachedThemeSettings();
-    const norm = normalizeThemeSettings(raw);
-    const paletteParam = searchParams.get("palette");
-    if (paletteParam === "divergence" || paletteParam === "eva" || paletteParam === "default") {
-      norm.matrixColorTheme = paletteParam;
-    }
-    const visualModeParam = searchParams.get("visualMode");
-    if (visualModeParam === "adaptive" || visualModeParam === "visual" || visualModeParam === "text") {
-      norm.overviewCardVisualMode = visualModeParam;
-    }
-    const microVisualParam = searchParams.get("microVisual");
-    if (microVisualParam === "dynamic" || microVisualParam === "static") {
-      norm.overviewMicroVisualMode = microVisualParam;
-    }
-    return norm;
-  }, [config?.theme_settings, searchParams]);
+  const sourceThemeSettings = useMemo(
+    () => normalizeThemeSettings(config?.theme_settings ?? readCachedThemeSettings()),
+    [config?.theme_settings],
+  );
 
   const sourceSignature = useMemo(
     () => JSON.stringify(pickManagedThemeSettings(sourceThemeSettings)),
@@ -124,7 +136,8 @@ export function useThemeManageDraft({
     }, 3000);
   }, []);
 
-  const savingDraftRef = useRef<ThemeDraft | null>(null);
+  const [saveDraft] = useState(createDraftSaver);
+  const submittedVersionRef = useRef(0);
   const editVersionRef = useRef(0);
 
   const patch = useCallback(
@@ -201,13 +214,44 @@ export function useThemeManageDraft({
   const patchPingLossColor = useCallback(
     (key: keyof PingLossColors, hex: string) => {
       editVersionRef.current += 1;
-      setDraft((prev) => ({
-        ...prev,
-        pingLossColors: {
+      setDraft((prev) => {
+        const next = {
           ...prev.pingLossColors,
           [key]: hex,
-        },
-      }));
+        };
+        if (key === "loss") {
+          next.low = hex;
+          next.medium = hex;
+          next.high = hex;
+        }
+        return {
+          ...prev,
+          pingLossColors: next,
+        };
+      });
+    },
+    [],
+  );
+
+  const resetPingLossTier = useCallback(
+    (key: keyof PingLossColors, defaultColor: string) => {
+      editVersionRef.current += 1;
+      setDraft((prev) => {
+        const nextColors = {
+          ...prev.pingLossColors,
+          [key]: defaultColor,
+        };
+        if (key === "loss") {
+          nextColors.low = defaultColor;
+          nextColors.medium = defaultColor;
+          nextColors.high = defaultColor;
+        }
+        return {
+          ...prev,
+          pingLossColors: nextColors,
+          ...(key !== "zero" ? { enablePingLossHatch: false } : {}),
+        };
+      });
     },
     [],
   );
@@ -218,6 +262,7 @@ export function useThemeManageDraft({
       ...prev,
       pingLossThresholds: DEFAULT_PING_LOSS_THRESHOLDS,
       pingLossColors: DEFAULT_PING_LOSS_COLORS,
+      enablePingLossHatch: false,
     }));
   }, []);
 
@@ -235,6 +280,10 @@ export function useThemeManageDraft({
     [],
   );
 
+  useEffect(() => {
+    if (syncPhase !== "error") applyMetricColors(draft.metricColors);
+  }, [draft.metricColors, syncPhase]);
+
   const applyStatusBarPreset = useCallback((preset: StatusBarPreset) => {
     editVersionRef.current += 1;
     setDraft((prev) => ({
@@ -242,7 +291,27 @@ export function useThemeManageDraft({
       trafficSpectrumColors: { ...preset.colors },
       pingLatencyColors: { ...preset.latencyColors },
       pingLossColors: { ...preset.lossColors },
+      enablePingLossHatch: preset.enablePingLossHatch ?? false,
+      metricColors: { ...preset.metricColors },
     }));
+  }, []);
+
+  const patchMetricColor = useCallback((key: MetricColorKey, color: string) => {
+    const hex = color.trim().toLowerCase();
+    if (!isValidHexColor(hex)) return;
+    editVersionRef.current += 1;
+    setDraft((prev) => ({
+      ...prev,
+      metricColors: { ...prev.metricColors, [key]: hex },
+    }));
+  }, []);
+
+  const resetMetricColors = useCallback(() => {
+    editVersionRef.current += 1;
+    setDraft((prev) => {
+      const matched = STATUS_BAR_PRESETS.find((p) => p.id === prev.matrixColorTheme);
+      return { ...prev, metricColors: { ...(matched?.metricColors ?? DEFAULT_CARD_METRIC_COLORS) } };
+    });
   }, []);
 
   const resetTrafficSpectrum = useCallback(() => {
@@ -420,7 +489,6 @@ export function useThemeManageDraft({
   const handleSave = async (overrideDraft?: Partial<ThemeDraft>) => {
     if (
       !config?.theme ||
-      savingDraftRef.current ||
       draftCostRateApiUrlInvalid ||
       draftMultiPingInvalid
     ) {
@@ -428,34 +496,34 @@ export function useThemeManageDraft({
     }
     const currentDraft = overrideDraft ? { ...draft, ...overrideDraft } : draft;
     if (overrideDraft) {
+      editVersionRef.current += 1;
       setDraft(currentDraft);
     }
     const currentDraftThemeSettings = draftToThemeSettings(currentDraft);
     const submittedEditVersion = editVersionRef.current;
-    savingDraftRef.current = currentDraft;
+    submittedVersionRef.current = submittedEditVersion;
+    const isCurrent = () => editVersionRef.current === submittedEditVersion;
+    if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
+    autoSaveFlushRef.current = null;
     setSyncPhase("saving");
     setError(null);
     setMessage(null);
     try {
-      const nextSettings: ThemeSettings & Record<string, unknown> = {
-        ...(config.theme_settings ?? {}),
-        ...currentDraftThemeSettings,
-      };
-      writeCachedThemeSettings(nextSettings);
-      const savePromise = saveThemeSettings(config.theme, nextSettings);
-      const minDelayPromise = new Promise((resolve) => setTimeout(resolve, 260));
-      await Promise.all([savePromise, minDelayPromise]);
-      lastSeededSignatureRef.current = managedSettingsSignature(nextSettings);
-      await queryClient.invalidateQueries({ queryKey: ["public"] });
-      if (editVersionRef.current === submittedEditVersion) {
+      await saveDraft(config, currentDraftThemeSettings, isCurrent);
+      lastSeededSignatureRef.current = managedSettingsSignature(currentDraftThemeSettings);
+      if (isCurrent()) {
         setSyncPhase("synced");
         setTimeout(() => {
           setSyncPhase((current) => (current === "synced" ? "idle" : current));
         }, 3000);
-      } else {
+      } else if (submittedVersionRef.current === submittedEditVersion) {
         setSyncPhase("idle");
       }
     } catch (saveError) {
+      if (!isCurrent()) {
+        if (submittedVersionRef.current === submittedEditVersion) setSyncPhase("idle");
+        throw saveError;
+      }
       setSyncPhase("error");
       if (
         saveError instanceof ApiRequestError &&
@@ -469,8 +537,6 @@ export function useThemeManageDraft({
       showToast(errMsg);
       setError(errMsg);
       throw saveError;
-    } finally {
-      savingDraftRef.current = null;
     }
   };
 
@@ -480,8 +546,9 @@ export function useThemeManageDraft({
   handleSaveRef.current = handleSave;
 
   useEffect(() => {
-    if (!config || editVersionRef.current === 0) return;
-    if (!isDirty) return;
+    autoSaveFlushRef.current = null;
+    if (!config || editVersionRef.current === submittedVersionRef.current) return;
+    if (!isDirty && syncPhase !== "saving") return;
     if (draftCostRateApiUrlInvalid || draftMultiPingInvalid) {
       if (autoSaveTimerRef.current) {
         clearTimeout(autoSaveTimerRef.current);
@@ -493,7 +560,7 @@ export function useThemeManageDraft({
 
     const performSave = () => {
       autoSaveFlushRef.current = null;
-      void handleSaveRef.current();
+      void handleSaveRef.current().catch(() => {});
     };
 
     autoSaveFlushRef.current = performSave;
@@ -509,6 +576,7 @@ export function useThemeManageDraft({
     draftMultiPingInvalid,
     isDirty,
     draftSignature,
+    syncPhase,
   ]);
 
   useEffect(() => {
@@ -520,8 +588,17 @@ export function useThemeManageDraft({
   }, []);
 
   const handleReset = useCallback(() => {
-    seedDrafts(sourceThemeSettings);
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    autoSaveFlushRef.current = null;
     editVersionRef.current += 1;
+    submittedVersionRef.current = editVersionRef.current;
+    seedDrafts(sourceThemeSettings);
+    applyMetricColors(sourceThemeSettings.metricColors);
+    setSyncPhase("idle");
+    setError(null);
     showToast("已恢复至当前保存的设置");
   }, [seedDrafts, sourceThemeSettings, showToast]);
 
@@ -535,8 +612,11 @@ export function useThemeManageDraft({
     resetPingLatency,
     patchPingLossThreshold,
     patchPingLossColor,
+    resetPingLossTier,
     resetPingLoss,
     patchTrafficSpectrumColor,
+    patchMetricColor,
+    resetMetricColors,
     applyStatusBarPreset,
     resetTrafficSpectrum,
     patchMultiPingTask,

@@ -1,4 +1,10 @@
-import type { NodeInfo, NodeMetrics, NodeRealtime, TrafficTrendSample } from "@/types/komari";
+import type {
+  NodeInfo,
+  NodeMetrics,
+  NodeRealtime,
+  TrafficCycleMode,
+  TrafficTrendSample,
+} from "@/types/komari";
 import { getNodes, getNodesLatestStatus } from "@/services/api";
 import { getRpc2Client } from "@/services/rpc2Client";
 
@@ -43,6 +49,7 @@ export interface HomeNodeSummary {
   load1: number;
   load5: number;
   load15: number;
+  uptime: number;
 }
 
 export interface NodeOnlineSummary {
@@ -127,6 +134,10 @@ function emptyMetrics(info: NodeInfo, online: boolean | null): NodeMetrics {
     trafficDown: 0,
     cycleUp: null,
     cycleDown: null,
+    trafficCycleMode: null,
+    trafficCycleStart: null,
+    trafficCycleEnd: null,
+    trafficCalibrated: false,
     uptime: 0,
     load1: 0,
     load5: 0,
@@ -156,15 +167,52 @@ function alignEmptyMetricsTotals(metrics: NodeMetrics, info: NodeInfo): NodeMetr
   };
 }
 
-// 累计流量直接跟随后端计数器下降；0 视为本帧缺样，避免局部帧闪零。
-export function resolveTrafficTotal(previous: number, raw: number): number {
-  return Number.isFinite(raw) && raw > 0 ? raw : previous;
+export interface TrafficLedgerMeta {
+  mode: TrafficCycleMode | null;
+  cycleStart: number | null;
+  cycleEnd: number | null;
+  calibrated: boolean;
 }
 
-function resolveTrafficTotals(previous: NodeMetrics, nextUp: number, nextDown: number) {
+// 累计流量直接跟随后端计数器下降；默认把 0 视为离线/缺样帧以防闪零，
+// 当 Komari 1.7.0 服务端账本在线下发周期重置或校准归零时（allowZero = true）立即放行 0。
+export function resolveTrafficTotal(
+  previous: number,
+  raw: number,
+  allowZero = false,
+): number {
+  if (!Number.isFinite(raw) || raw < 0) return previous;
+  if (raw === 0) return allowZero ? 0 : previous;
+  return raw;
+}
+
+export function shouldAllowZeroTrafficTotal(
+  previous: Pick<NodeMetrics, "trafficCycleStart">,
+  online: boolean,
+  ledger?: TrafficLedgerMeta,
+): boolean {
+  if (!online || !ledger) return false;
+  if (ledger.mode != null && ledger.mode !== "agent") return true;
+  if (ledger.calibrated) return true;
+  if (
+    ledger.cycleStart != null &&
+    previous.trafficCycleStart != null &&
+    ledger.cycleStart !== previous.trafficCycleStart
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolveTrafficTotals(
+  previous: NodeMetrics,
+  nextUp: number,
+  nextDown: number,
+  allowZero = false,
+) {
   return {
-    up: resolveTrafficTotal(previous.trafficUp, nextUp),
-    down: resolveTrafficTotal(previous.trafficDown, nextDown),
+    up: resolveTrafficTotal(previous.trafficUp, nextUp, allowZero),
+    down: resolveTrafficTotal(previous.trafficDown, nextDown, allowZero),
   };
 }
 
@@ -172,6 +220,7 @@ function mergeRealtime(
   metrics: NodeMetrics,
   rt: NodeRealtime,
   online: boolean,
+  ledger?: TrafficLedgerMeta,
 ): NodeMetrics {
   const ramUsed = rt.ram.used;
   const ramTotal = rt.ram.total;
@@ -180,11 +229,19 @@ function mergeRealtime(
   const diskUsed = rt.disk.used;
   const diskTotal = rt.disk.total;
   const updatedAt = toTimestamp(rt.updated_at);
+  const allowZero = shouldAllowZeroTrafficTotal(metrics, online, ledger);
   const trafficTotals = resolveTrafficTotals(
     metrics,
-    rt.network?.totalUp ?? 0,
-    rt.network?.totalDown ?? 0,
+    rt.network.totalUp,
+    rt.network.totalDown,
+    allowZero,
   );
+  const hasLedgerPayload =
+    ledger != null &&
+    (ledger.mode != null ||
+      ledger.cycleStart != null ||
+      ledger.cycleEnd != null ||
+      ledger.calibrated);
 
   return {
     online,
@@ -201,6 +258,10 @@ function mergeRealtime(
     netDown: rt.network?.down ?? 0,
     trafficUp: trafficTotals.up,
     trafficDown: trafficTotals.down,
+    trafficCycleMode: hasLedgerPayload ? ledger.mode : (metrics.trafficCycleMode ?? null),
+    trafficCycleStart: hasLedgerPayload ? ledger.cycleStart : (metrics.trafficCycleStart ?? null),
+    trafficCycleEnd: hasLedgerPayload ? ledger.cycleEnd : (metrics.trafficCycleEnd ?? null),
+    trafficCalibrated: hasLedgerPayload ? ledger.calibrated : (metrics.trafficCalibrated ?? false),
     uptime: rt.uptime ?? 0,
     load1: rt.load?.load1 ?? 0,
     load5: rt.load?.load5 ?? 0,
@@ -230,6 +291,10 @@ function shallowEqualMetrics(a: NodeMetrics, b: NodeMetrics) {
     a.trafficDown === b.trafficDown &&
     a.cycleUp === b.cycleUp &&
     a.cycleDown === b.cycleDown &&
+    a.trafficCycleMode === b.trafficCycleMode &&
+    a.trafficCycleStart === b.trafficCycleStart &&
+    a.trafficCycleEnd === b.trafficCycleEnd &&
+    a.trafficCalibrated === b.trafficCalibrated &&
     a.uptime === b.uptime &&
     a.load1 === b.load1 &&
     a.load5 === b.load5 &&
@@ -496,6 +561,17 @@ function asRecord(value: unknown): RealtimePayload {
     : {};
 }
 
+export function trafficTotalsFromLatest(raw: unknown) {
+  const payload = asRecord(raw);
+  const network = asRecord(payload.network);
+  const read = (value: unknown) =>
+    typeof value === "string" && !value.trim() ? NaN : asNumber(value, NaN);
+  return {
+    totalUp: read(network.totalUp ?? payload.net_total_up),
+    totalDown: read(network.totalDown ?? payload.net_total_down),
+  };
+}
+
 export function cycleTrafficFromLatest(raw: unknown): { up: number | null; down: number | null } {
   const payload = asRecord(raw);
   const quality = asRecord(payload.quality);
@@ -516,6 +592,34 @@ export function cycleTrafficFromLatest(raw: unknown): { up: number | null; down:
     return { up: value(payload.cycle_up), down: value(payload.cycle_down) };
   }
   return { up: null, down: null };
+}
+
+const VALID_TRAFFIC_CYCLE_MODES = new Set<TrafficCycleMode>([
+  "agent",
+  "monthly",
+  "fixed_days",
+  "manual",
+]);
+
+/** 解析 Komari 1.7.0 `common:getNodesLatestStatus` 新增的服务端流量账本与校准字段。 */
+export function trafficLedgerFromLatest(raw: unknown): TrafficLedgerMeta {
+  const payload = asRecord(raw);
+  const rawMode =
+    typeof payload.traffic_cycle_mode === "string"
+      ? payload.traffic_cycle_mode.trim().toLowerCase()
+      : "";
+  const mode = VALID_TRAFFIC_CYCLE_MODES.has(rawMode as TrafficCycleMode)
+    ? (rawMode as TrafficCycleMode)
+    : null;
+  const startTs = toTimestamp(payload.traffic_cycle_start as string | number | undefined);
+  const endTs = toTimestamp(payload.traffic_cycle_end as string | number | undefined);
+  const calibrated = asBoolean(payload.traffic_calibrated, false);
+  return {
+    mode,
+    cycleStart: startTs > 0 ? startTs : null,
+    cycleEnd: endTs > 0 ? endTs : null,
+    calibrated,
+  };
 }
 
 function asBoolean(value: unknown, fallback: boolean): boolean {
@@ -598,8 +702,7 @@ function normalizeRealtime(
       network: {
         up: asNumber(network.up),
         down: asNumber(network.down),
-        totalUp: asNumber(network.totalUp),
-        totalDown: asNumber(network.totalDown),
+        ...trafficTotalsFromLatest(payload),
       },
       connections: {
         tcp: asNumber(connections.tcp),
@@ -633,8 +736,7 @@ function normalizeRealtime(
     network: {
       up: asNumber(payload.net_out),
       down: asNumber(payload.net_in),
-      totalUp: asNumber(payload.net_total_up),
-      totalDown: asNumber(payload.net_total_down),
+      ...trafficTotalsFromLatest(payload),
     },
     connections: {
       tcp: resolveFlatConnectionsTcp(payload),
@@ -659,13 +761,14 @@ function applyLatestStatus(records: Record<string, unknown>) {
     if (!meta || !prev) continue;
     const rawRecord = records[uuid];
     const online = resolveOnline(rawRecord);
+    const ledger = trafficLedgerFromLatest(rawRecord);
     const realtime = normalizeRealtime(rawRecord, meta, prev);
     const merged = realtime
-      ? mergeRealtime(prev, realtime, online)
+      ? mergeRealtime(prev, realtime, online, ledger)
       : { ...prev, online };
     const cycle = cycleTrafficFromLatest(rawRecord);
-    merged.cycleUp = cycle.up;
-    merged.cycleDown = cycle.down;
+    merged.cycleUp = cycle.up ?? prev.cycleUp;
+    merged.cycleDown = cycle.down ?? prev.cycleDown;
 
     if (!shallowEqualMetrics(prev, merged)) {
       if (nextMetricsByUuid === state.metricsByUuid) {
@@ -760,8 +863,11 @@ function applyNodeSync(
       const rawRecord = initialStatusRecords?.[info.uuid];
       if (rawRecord != null) {
         const online = resolveOnline(rawRecord);
+        const ledger = trafficLedgerFromLatest(rawRecord);
         const realtime = normalizeRealtime(rawRecord, info, base);
-        nextMetrics = realtime ? mergeRealtime(base, realtime, online) : { ...base, online };
+        nextMetrics = realtime
+          ? mergeRealtime(base, realtime, online, ledger)
+          : { ...base, online };
         const cycle = cycleTrafficFromLatest(rawRecord);
         nextMetrics.cycleUp = cycle.up;
         nextMetrics.cycleDown = cycle.down;
@@ -1257,6 +1363,7 @@ export function getHomeNodeSummariesSnapshot(): HomeNodeSummary[] {
         load1: metrics?.online === false ? 0 : metrics?.load1 ?? 0,
         load5: metrics?.online === false ? 0 : metrics?.load5 ?? 0,
         load15: metrics?.online === false ? 0 : metrics?.load15 ?? 0,
+        uptime: metrics?.online === false ? 0 : metrics?.uptime ?? 0,
       };
     })
     .filter((item): item is HomeNodeSummary => Boolean(item));
@@ -1289,7 +1396,8 @@ export function getHomeNodeSummariesSnapshot(): HomeNodeSummary[] {
         prev.process === item.process &&
         prev.load1 === item.load1 &&
         prev.load5 === item.load5 &&
-        prev.load15 === item.load15
+        prev.load15 === item.load15 &&
+        prev.uptime === item.uptime
       );
     })
   ) {

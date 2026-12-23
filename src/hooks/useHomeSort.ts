@@ -82,10 +82,16 @@ function emitChange(next: SortPref | null) {
 }
 
 export interface HomeSortControlState {
+  reset: () => void;
   field: HomeSortField;
   direction: HomeSortDirection;
   setField: (field: HomeSortField) => void;
   toggleDirection: () => void;
+}
+
+function resetHomeSort() {
+  clearOverride();
+  emitChange(null);
 }
 
 export function useHomeSort(): HomeSortControlState {
@@ -100,8 +106,7 @@ export function useHomeSort(): HomeSortControlState {
   const apply = useCallback(
     (next: SortPref) => {
       if (next.field === defaultField && next.dir === defaultDir) {
-        clearOverride();
-        emitChange(null);
+        resetHomeSort();
       } else {
         writeOverride(next);
         emitChange(next);
@@ -123,7 +128,7 @@ export function useHomeSort(): HomeSortControlState {
   }, [apply, field, direction]);
 
   return useMemo(
-    () => ({ field, direction, setField, toggleDirection }),
+    () => ({ field, direction, setField, toggleDirection, reset: resetHomeSort }),
     [field, direction, setField, toggleDirection],
   );
 }

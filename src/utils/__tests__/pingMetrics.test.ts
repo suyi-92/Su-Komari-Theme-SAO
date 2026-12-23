@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { PingTaskStats } from "@/types/komari";
 import {
   mergePingMetricSeries,
+  bucketPingLoss,
   pingTasksFromMetricStats,
   reconcilePingMetricStats,
   resolvePingSampleCounts,
@@ -12,6 +13,18 @@ import {
 } from "@/utils/pingMetrics";
 
 const CLIENT = "node-a";
+
+it("weights only mapped samples and leaves unsampled loss unknown", () => {
+  expect(bucketPingLoss([
+    { time: 0, total: 10, lost: 1 }, { time: 4, total: 2, lost: 2 }, { time: 5, total: 1, lost: 1 },
+  ], { times: [2, 10], bucketByTime: new Map([[0, 0], [4, 0], [10, 1]]) })).toEqual([25, null]);
+});
+
+it("rejects malformed task identifiers in metric tags", () => {
+  const line = series(PING_LATENCY_METRIC, 45, 1);
+  line.tags.task_id = "42-other";
+  expect(mergePingMetricSeries([line])).toEqual([]);
+});
 const TIME = "2026-07-13T02:00:00Z";
 
 function series(

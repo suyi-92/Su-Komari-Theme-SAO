@@ -22,7 +22,7 @@ export const DEFAULT_HOMEPAGE_MULTI_PING_TASK_IDS: readonly number[] = [1, 2, 3]
 
 const invertedBindingsCache = new WeakMap<HomepagePingTaskBindings, Map<string, number>>();
 
-function parseTaskId(taskId: string) {
+export function parseTaskId(taskId: string) {
   if (!/^\d+$/.test(taskId)) return null;
   const parsed = Number(taskId);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;

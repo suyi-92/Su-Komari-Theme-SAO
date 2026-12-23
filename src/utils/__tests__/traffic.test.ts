@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { computeTrafficUsed, resolveTrafficUsage, trafficTypeLabel } from "@/utils/traffic";
+import {
+  computeTrafficUsed,
+  resolveTrafficCycleDisplay,
+  trafficCounters,
+  resolveTrafficUsage,
+  trafficTypeLabel,
+} from "@/utils/traffic";
 
 describe("computeTrafficUsed", () => {
   it("reduces up/down per type", () => {
@@ -71,5 +77,71 @@ describe("trafficTypeLabel", () => {
   it("falls back to max label for empty/unknown", () => {
     expect(trafficTypeLabel("")).toBe("上下取大");
     expect(trafficTypeLabel(undefined)).toBe("上下取大");
+  });
+});
+
+describe("resolveTrafficCycleDisplay (Komari 1.7.0)", () => {
+  const now = Date.UTC(2026, 11, 19, 12, 0, 0);
+  const day = 86_400_000;
+
+  it("returns null for legacy or agent mode", () => {
+    expect(resolveTrafficCycleDisplay({ limit: 100 }, now)).toBeNull();
+    expect(resolveTrafficCycleDisplay({ limit: 100, mode: "agent", cycleEnd: now + day }, now)).toBeNull();
+  });
+
+  it("keeps incomplete cycle pairs separate from cumulative totals", () => {
+    const totals = { trafficUp: 500, trafficDown: 800, cycleUp: 0 };
+    expect(trafficCounters(totals)).toEqual({ up: 500, down: 800, hasCycle: false });
+    expect(trafficCounters({ ...totals, cycleDown: 4 })).toEqual({ up: 0, down: 4, hasCycle: true });
+  });
+
+  it.each([0, -1, Infinity, NaN])("omits countdown for unlimited quota %s", (limit) => {
+    expect(resolveTrafficUsage("sum", 1, 2, limit).unlimited).toBe(true);
+    expect(resolveTrafficCycleDisplay({ limit, mode: "monthly", cycleEnd: now + day }, now)).toBeNull();
+  });
+
+  it("formats monthly mode with reset countdown and inline label", () => {
+    const display = resolveTrafficCycleDisplay(
+      {
+        mode: "monthly",
+        limit: 100,
+        cycleStart: now - 18 * day,
+        cycleEnd: now + 12 * day,
+      },
+      now,
+    );
+    expect(display).not.toBeNull();
+    expect(display?.modeLabel).toBe("按月统计");
+    expect(display?.resetCountdown).toBe("12天后重置");
+    expect(display?.compactText).toBe("12天后重置");
+    expect(display?.inlineLabel).toContain("12天后重置");
+    expect(display?.summary).toContain("按月统计");
+    expect(display?.summary).toContain("12天后重置");
+  });
+
+  it("formats sub-day, sub-hour, and overdue reset countdowns", () => {
+    expect(
+      resolveTrafficCycleDisplay({ limit: 100, mode: "fixed_days", cycleEnd: now + 6 * 3_600_000 }, now)
+        ?.resetCountdown,
+    ).toBe("6小时后重置");
+    expect(
+      resolveTrafficCycleDisplay({ limit: 100, mode: "fixed_days", cycleEnd: now + 20 * 60_000 }, now)
+        ?.resetCountdown,
+    ).toBe("1小时内重置");
+    expect(
+      resolveTrafficCycleDisplay({ limit: 100, mode: "fixed_days", cycleEnd: now - 1000 }, now)
+        ?.resetCountdown,
+    ).toBe("即将重置");
+  });
+
+  it("formats manual mode without card text and shows readable start-date label on detail", () => {
+    const display = resolveTrafficCycleDisplay(
+      { limit: 100, mode: "manual", cycleStart: now - 10 * day, cycleEnd: now + day },
+      now,
+    );
+    expect(display?.modeLabel).toBe("手动统计");
+    expect(display?.resetCountdown).toBeNull();
+    expect(display?.compactText).toBeNull();
+    expect(display?.inlineLabel).toContain("起累计");
   });
 });

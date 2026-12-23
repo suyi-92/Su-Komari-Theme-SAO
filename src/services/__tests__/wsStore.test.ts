@@ -3,6 +3,9 @@ import {
   cycleTrafficFromLatest,
   resolveFlatConnectionsTcp,
   resolveTrafficTotal,
+  shouldAllowZeroTrafficTotal,
+  trafficLedgerFromLatest,
+  trafficTotalsFromLatest,
 } from "@/services/wsStore";
 
 // 像 resolveTrafficTotals 每个 tick 那样,把一串原始累计读数喂给 resolver:把上一个显示值
@@ -16,6 +19,25 @@ function drive(readings: number[]): number[] {
 }
 
 describe("resolveTrafficTotal", () => {
+  it.each([undefined, null, -1, " ", "bad", Infinity, false])("keeps each absent or invalid direction (%s)", (value) => {
+    const ledger = trafficLedgerFromLatest({ traffic_cycle_mode: "monthly" });
+    const online = shouldAllowZeroTrafficTotal({}, true, ledger);
+    const offline = shouldAllowZeroTrafficTotal({}, false, ledger);
+    const flat = trafficTotalsFromLatest({ net_total_up: 0, net_total_down: value });
+    const nested = trafficTotalsFromLatest({ network: { totalUp: value, totalDown: "0" } });
+    expect(resolveTrafficTotal(10, flat.totalUp, online)).toBe(0);
+    expect(resolveTrafficTotal(20, flat.totalDown, online)).toBe(20);
+    expect(resolveTrafficTotal(10, nested.totalUp, online)).toBe(10);
+    expect(resolveTrafficTotal(20, nested.totalDown, online)).toBe(0);
+    expect(resolveTrafficTotal(20, nested.totalDown, offline)).toBe(20);
+  });
+
+  it("reads cycle and accumulated counters independently in mixed frames", () => {
+    const frame = { network: { totalDown: 81 }, net_total_up: 72, cycle_up: 0, cycle_down: 7 };
+    expect(trafficTotalsFromLatest(frame)).toEqual({ totalUp: 72, totalDown: 81 });
+    expect(cycleTrafficFromLatest(frame)).toEqual({ up: 0, down: 7 });
+  });
+
   it("passes the backend counter through unchanged while it climbs", () => {
     expect(drive([10, 20, 30])).toEqual([10, 20, 30]);
   });
@@ -43,6 +65,12 @@ describe("resolveTrafficTotal", () => {
 
   it("does not surface a value until a real reading arrives", () => {
     expect(drive([0, 0, 10])).toEqual([0, 0, 10]);
+  });
+
+  it("allows an explicit zero reading when server ledger reset/calibration is active", () => {
+    expect(resolveTrafficTotal(50, 0, false)).toBe(50);
+    expect(resolveTrafficTotal(50, 0, true)).toBe(0);
+    expect(resolveTrafficTotal(50, -1, true)).toBe(50);
   });
 });
 
@@ -98,5 +126,50 @@ describe("cycleTrafficFromLatest", () => {
         traffic_down: 2097152,
       }),
     ).toEqual({ up: null, down: null });
+  });
+});
+
+describe("trafficLedgerFromLatest (Komari 1.7.0)", () => {
+  it("parses traffic_cycle_mode, timestamps, and calibration flag", () => {
+    const start = "2026-12-01T00:00:00Z";
+    const end = "2027-01-01T00:00:00Z";
+    expect(
+      trafficLedgerFromLatest({
+        traffic_cycle_mode: "monthly",
+        traffic_cycle_start: start,
+        traffic_cycle_end: end,
+        traffic_calibrated: true,
+      }),
+    ).toEqual({
+      mode: "monthly",
+      cycleStart: Date.parse(start),
+      cycleEnd: Date.parse(end),
+      calibrated: true,
+    });
+  });
+
+  it("ignores unknown modes and returns defaults on legacy Komari payloads", () => {
+    expect(
+      trafficLedgerFromLatest({
+        net_total_up: 1000,
+        traffic_cycle_mode: "unknown_future_mode",
+      }),
+    ).toEqual({
+      mode: null,
+      cycleStart: null,
+      cycleEnd: null,
+      calibrated: false,
+    });
+  });
+
+  it("permits zero totals only for online server-managed / calibrated / rolled-over ledgers", () => {
+    const monthly = { mode: "monthly" as const, cycleStart: 1000, cycleEnd: 2000, calibrated: false };
+    const agent = { mode: "agent" as const, cycleStart: null, cycleEnd: null, calibrated: false };
+    const calibratedAgent = { mode: "agent" as const, cycleStart: null, cycleEnd: null, calibrated: true };
+
+    expect(shouldAllowZeroTrafficTotal({ trafficCycleStart: 1000 }, true, monthly)).toBe(true);
+    expect(shouldAllowZeroTrafficTotal({ trafficCycleStart: 1000 }, false, monthly)).toBe(false);
+    expect(shouldAllowZeroTrafficTotal({ trafficCycleStart: null }, true, agent)).toBe(false);
+    expect(shouldAllowZeroTrafficTotal({ trafficCycleStart: null }, true, calibratedAgent)).toBe(true);
   });
 });

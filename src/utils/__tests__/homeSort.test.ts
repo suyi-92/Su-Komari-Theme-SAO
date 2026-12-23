@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { useHomeSort, type HomeSortControlState } from "@/hooks/useHomeSort";
 import type { HomeNodeSummary } from "@/services/wsStore";
 import {
   reconcileSpeedOrder,
@@ -7,6 +10,28 @@ import {
   type HomeSortDirection,
   type HomeSortField,
 } from "@/utils/homeSort";
+
+vi.mock("@/hooks/useThemeSettings", () => ({
+  useThemeSettings: () => ({ homeSortField: "uptime", homeSortDirection: "asc" }),
+}));
+
+it("resets both fields to the administrator preference even when its direction is non-natural", () => {
+  const removeItem = vi.fn();
+  vi.stubGlobal("sessionStorage", { getItem: () => '{"field":"name","dir":"desc"}', removeItem });
+  let state!: HomeSortControlState;
+  function Probe() {
+    state = useHomeSort();
+    return state.field + "/" + state.direction;
+  }
+  try {
+    expect(renderToStaticMarkup(createElement(Probe))).toBe("name/desc");
+    state.reset();
+    expect(removeItem).toHaveBeenCalledExactlyOnceWith("komaritheme:home-sort");
+    expect(renderToStaticMarkup(createElement(Probe))).toBe("uptime/asc");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 function node(partial: Partial<HomeNodeSummary> & Pick<HomeNodeSummary, "uuid">): HomeNodeSummary {
   return {
@@ -32,6 +57,7 @@ function node(partial: Partial<HomeNodeSummary> & Pick<HomeNodeSummary, "uuid">)
     load1: 0,
     load5: 0,
     load15: 0,
+    uptime: 0,
     ...partial,
   };
 }
@@ -87,6 +113,17 @@ describe("sortHomeNodes", () => {
     expect(order(nodes, "name", "desc", context)).toEqual(["1", "3", "2"]);
   });
 
+  it("uptime sorts by seconds descending (longest online first), offline sinks", () => {
+    const nodes = [
+      node({ uuid: "short", uptime: 3600 }),
+      node({ uuid: "long", uptime: 864000 }),
+      node({ uuid: "mid", uptime: 86400 }),
+      node({ uuid: "off", uptime: 9999999, online: false }),
+    ];
+    expect(order(nodes, "uptime", "desc")).toEqual(["long", "mid", "short", "off"]);
+    expect(order(nodes, "uptime", "asc")).toEqual(["short", "mid", "long", "off"]);
+  });
+
   it("traffic sorts by total (up + down) descending", () => {
     const nodes = [
       node({ uuid: "lo", trafficUp: 1, trafficDown: 1 }),
@@ -134,6 +171,11 @@ describe("sortHomeNodes", () => {
 });
 
 describe("reconcileSpeedOrder", () => {
+  it("sorts offline nodes by weight then uuid even while speed ranks are frozen", () => {
+    const nodes = ["b", "c", "a"].map((uuid) => node({ uuid, online: false, weight: uuid === "b" ? 1 : 0 }));
+    expect(reconcileSpeedOrder(nodes, ["b", "c", "a"]).map((n) => n.uuid)).toEqual(["a", "c", "b"]);
+  });
+
   it("keeps frozen rank but immediately sinks a node that went offline between resorts", () => {
     const nodes = [
       node({ uuid: "a" }),
