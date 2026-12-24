@@ -358,6 +358,82 @@ export function clearYesterdayBestDisplayCache(scope?: YesterdayBestScope): void
   }
 }
 
+function isValidPersistedLeaderboardRow(
+  row: unknown,
+  candidateSet: ReadonlySet<string> | null,
+): row is YesterdayLeaderboardItem {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return false;
+  const item = row as Record<string, unknown>;
+  if (typeof item.uuid !== "string" || item.uuid.length === 0) return false;
+  if (candidateSet && !candidateSet.has(item.uuid)) return false;
+  if (typeof item.date !== "string" || item.date.length === 0) return false;
+  for (const numKey of [
+    "score",
+    "avgLatency",
+    "avgLoss",
+    "cv",
+    "spikeRatio",
+    "sampleCount",
+    "rank",
+  ]) {
+    const val = item[numKey];
+    if (typeof val !== "number" || !Number.isFinite(val)) return false;
+  }
+  if (item.p99 != null && (typeof item.p99 !== "number" || !Number.isFinite(item.p99))) {
+    return false;
+  }
+  if (item.isQualified !== undefined && typeof item.isQualified !== "boolean") {
+    return false;
+  }
+  if (item.missingCarriers !== undefined && !Array.isArray(item.missingCarriers)) {
+    return false;
+  }
+  if (item.coveredCarriers !== undefined && !Array.isArray(item.coveredCarriers)) {
+    return false;
+  }
+  return true;
+}
+
+function readYesterdayLeaderboardCacheEntry(
+  scopeOrNow: YesterdayBestScope | number = "tri",
+  maybeNow = Date.now(),
+  includeIpv6 = false,
+  candidateUuids?: string[],
+  allowStale = false,
+): { leaderboard: YesterdayLeaderboardItem[]; timestamp: number } | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const storage = window.localStorage;
+    if (!storage) return null;
+    const scope: YesterdayBestScope = typeof scopeOrNow === "string" ? scopeOrNow : "tri";
+    const now: number = typeof scopeOrNow === "number" ? scopeOrNow : maybeNow;
+    const raw = storage.getItem(getStorageKey(LEADERBOARD_STORAGE_KEY, scope, includeIpv6));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const { todayDateStr } = getTodayCacheKey(now);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      parsed.date === todayDateStr &&
+      typeof parsed.timestamp === "number" &&
+      Number.isFinite(parsed.timestamp) &&
+      now >= parsed.timestamp &&
+      (allowStale || now - parsed.timestamp < CACHE_TTL_MS) &&
+      Array.isArray(parsed.leaderboard) &&
+      (candidateUuids === undefined || parsed.candidateKey === getCandidateKey(candidateUuids))
+    ) {
+      const candidateSet = candidateUuids ? new Set(candidateUuids) : null;
+      if (!parsed.leaderboard.every((row: unknown) => isValidPersistedLeaderboardRow(row, candidateSet))) {
+        return null;
+      }
+      return { leaderboard: parsed.leaderboard, timestamp: parsed.timestamp };
+    }
+  } catch {
+    // 忽略异常
+  }
+  return null;
+}
+
 /**
  * 获取天梯榜持久化缓存
  */
@@ -368,28 +444,13 @@ export function getYesterdayLeaderboardCache(
   candidateUuids?: string[],
   allowStale = false,
 ): YesterdayLeaderboardItem[] | null {
-  if (typeof window === "undefined" || !window.localStorage) return null;
-  try {
-    const scope: YesterdayBestScope = typeof scopeOrNow === "string" ? scopeOrNow : "tri";
-    const now: number = typeof scopeOrNow === "number" ? scopeOrNow : maybeNow;
-    const raw = window.localStorage.getItem(getStorageKey(LEADERBOARD_STORAGE_KEY, scope, includeIpv6));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    const { todayDateStr } = getTodayCacheKey(now);
-    if (
-      parsed &&
-      parsed.date === todayDateStr &&
-      typeof parsed.timestamp === "number" &&
-      now >= parsed.timestamp && (allowStale || now - parsed.timestamp < CACHE_TTL_MS) &&
-      Array.isArray(parsed.leaderboard) &&
-      (candidateUuids === undefined || parsed.candidateKey === getCandidateKey(candidateUuids))
-    ) {
-      return parsed.leaderboard;
-    }
-  } catch {
-    // 忽略异常
-  }
-  return null;
+  return readYesterdayLeaderboardCacheEntry(
+    scopeOrNow,
+    maybeNow,
+    includeIpv6,
+    candidateUuids,
+    allowStale,
+  )?.leaderboard ?? null;
 }
 
 /**
@@ -421,6 +482,7 @@ export function setYesterdayLeaderboardCache(
 export interface YesterdayLeaderboardResult {
   best: YesterdayBestNodeResult | null;
   leaderboard: YesterdayLeaderboardItem[];
+  timestamp?: number;
 }
 
 interface YesterdayLeaderboardOptions {
@@ -445,9 +507,31 @@ export function getMemoryYesterdayLeaderboardResult(
   { scope = "tri", includeIpv6 = false, now = Date.now() }: Pick<YesterdayLeaderboardOptions, "scope" | "includeIpv6" | "now"> = {},
 ): YesterdayLeaderboardResult | undefined {
   const { yesterdayDateStr } = getYesterdayTimeWindow(now);
-  const entry = memoryBestCache.get(`${scope}:${includeIpv6}`);
-  if (entry?.requestKey === `${yesterdayDateStr}:${getCandidateKey(candidateUuids)}` && now - entry.timestamp < CACHE_TTL_MS) {
+  const selectionKey = `${scope}:${includeIpv6}`;
+  const requestKey = `${yesterdayDateStr}:${getCandidateKey(candidateUuids)}`;
+  const entry = memoryBestCache.get(selectionKey);
+  if (entry?.requestKey === requestKey && now - entry.timestamp < CACHE_TTL_MS) {
     return entry.result;
+  }
+  const persisted = readYesterdayLeaderboardCacheEntry(
+    scope,
+    now,
+    includeIpv6,
+    candidateUuids,
+    false,
+  );
+  if (persisted && persisted.leaderboard.length > 0) {
+    const result: YesterdayLeaderboardResult = {
+      best: persisted.leaderboard.find((row) => row.isQualified) || null,
+      leaderboard: persisted.leaderboard,
+      timestamp: persisted.timestamp,
+    };
+    memoryBestCache.set(selectionKey, {
+      requestKey,
+      timestamp: persisted.timestamp,
+      result,
+    });
+    return result;
   }
   return undefined;
 }
@@ -730,7 +814,7 @@ export async function calculateYesterdayBestLeaderboard(
     // 只有合格未缺考的节点，才有资格当选昨日最佳总冠军！
     const bestNode = leaderboard.find((item) => item.isQualified) || null;
 
-    return { best: bestNode, leaderboard };
+    return { best: bestNode, leaderboard, timestamp: now };
   };
 
   const promise = calculate().then((result) => {
@@ -740,9 +824,12 @@ export async function calculateYesterdayBestLeaderboard(
     if (degraded) {
       const memory = memoryBestCache.get(selectionKey);
       if (memory?.requestKey === requestKey && memory.result.best) return memory.result;
-      const leaderboard = getYesterdayLeaderboardCache(scope, now, includeIpv6, candidateUuids, true);
+      const staleEntry = readYesterdayLeaderboardCacheEntry(scope, now, includeIpv6, candidateUuids, true);
+      const leaderboard = staleEntry?.leaderboard;
       const best = leaderboard?.find((row) => row.isQualified);
-      return best && leaderboard ? { best, leaderboard } : result;
+      return best && leaderboard
+        ? { best, leaderboard, timestamp: staleEntry?.timestamp }
+        : result;
     }
     if (latestRequests.get(selectionKey) === promise) {
       memoryBestCache.set(selectionKey, { requestKey, timestamp: now, result });

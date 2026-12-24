@@ -4,6 +4,7 @@ import { useMinuteClock } from "@/hooks/useClock";
 import { useNodeCardSnapshots } from "@/hooks/useNode";
 import {
   buildPingBuckets,
+  useMultiPingCatalogState,
   useNodePingOverview,
   useNodePingOverviewLines,
   usePingBuckets,
@@ -11,7 +12,7 @@ import {
 import { useThemeSettings } from "@/hooks/useThemeSettings";
 import { usePriceVisibility } from "@/hooks/usePriceVisibility";
 import { getCachedPublicPingTasks } from "@/services/api";
-import type { HomepagePingDisplayLine, HomepagePingLine } from "@/types/komari";
+import type { HomepagePingDisplayLine } from "@/types/komari";
 import { formatCompactRenewalPrice, formatRenewalPrice } from "@/utils/billing";
 import { getExpireTextColor } from "@/utils/expireStatus";
 import {
@@ -74,33 +75,47 @@ export function useNodeCardModel(
   const multiPingActive = includeMultiPing && multiPingConfigured;
   const singlePingOverview = useNodePingOverview(uuid, !multiPingConfigured);
   const realPingLines = useNodePingOverviewLines(uuid, multiPingConfigured);
+  const multiCatalogState = useMultiPingCatalogState(
+    multiPingConfigured && realPingLines.length === 0,
+  );
   const primaryMultiPingLine = useMemo(() => {
     if (!multiPingConfigured || multiPingActive) return undefined;
-    const primaryTaskId = homepageMultiPingTaskIds[0];
-    return realPingLines.find((line) => line.taskId === primaryTaskId);
-  }, [homepageMultiPingTaskIds, multiPingActive, multiPingConfigured, realPingLines]);
+    return realPingLines[0];
+  }, [multiPingActive, multiPingConfigured, realPingLines]);
 
   const realPing = primaryMultiPingLine ?? singlePingOverview;
 
+  // 多线模式下：已有分配行，或任务目录尚未完成(pending/error)时视为有绑定以展示加载中/失败；
+  // 目录解析成功(ready)且该节点确实分配了 0 条任务时视为未绑定，正确显示“未配置”并允许单行模拟兜底。
   const hasRealHomepagePingBinding = useMemo(
     () =>
-      multiPingConfigured || hasHomepagePingTaskBinding(uuid, homepagePingBindings),
-    [homepagePingBindings, multiPingConfigured, uuid],
+      multiPingConfigured
+        ? realPingLines.length > 0 || multiCatalogState !== "ready"
+        : hasHomepagePingTaskBinding(uuid, homepagePingBindings),
+    [homepagePingBindings, multiCatalogState, multiPingConfigured, realPingLines.length, uuid],
   );
   const now = useMinuteClock();
+  const allowFakeFallback =
+    fakePingForUnbound &&
+    !multiPingActive &&
+    (!multiPingConfigured || (multiCatalogState === "ready" && realPingLines.length === 0));
   const ping = useFakePingFallback(
     uuid,
     realPing,
     metrics?.online === true,
-    fakePingForUnbound && !multiPingActive,
+    allowFakeFallback,
     homepagePingBindings,
   );
   // 状态跟随每条任务数据进入 Store,不再订阅全局 isRefreshing。这样后台轮询开始/结束
   // 时不会让所有节点卡片仅因一个布尔值变化而重渲染。
+  const effectiveLoadState =
+    multiPingConfigured && realPingLines.length === 0
+      ? multiCatalogState
+      : (ping.loadState ?? "pending");
   const pingLoading =
-    hasRealHomepagePingBinding && (ping.loadState ?? "pending") === "pending";
+    hasRealHomepagePingBinding && effectiveLoadState === "pending";
   const pingError =
-    hasRealHomepagePingBinding && ping.loadState === "error";
+    hasRealHomepagePingBinding && effectiveLoadState === "error";
   const shouldRenderPingBars = shouldRenderHomepagePingBars(
     hasRealHomepagePingBinding,
     ping.isAssigned,
@@ -112,50 +127,22 @@ export function useNodeCardModel(
   );
   // 与 usePingBuckets 同理:窗口按分钟前移,不依赖数据刷新才滑动。
   const homepagePingLines = useMemo<HomepagePingDisplayLine[]>(() => {
-    if (
-      !multiPingActive
-    ) {
+    if (!multiPingActive) {
       return [];
     }
-    return homepageMultiPingTaskIds.map((taskId) => {
-      const loaded = realPingLines.find((line) => line.taskId === taskId);
-      const cachedTask = getCachedPublicPingTasks()?.find((t) => t.id === taskId);
-      const cachedName =
-        cachedTask?.name && !isFallbackTaskName(cachedTask.name)
-          ? cachedTask.name
-          : undefined;
-      const initialTaskName =
-        loaded && !isFallbackTaskName(loaded.taskName)
-          ? loaded.taskName
-          : cachedName ?? loaded?.taskName ?? `任务 #${taskId}`;
-      const line: HomepagePingLine = loaded
-        ? loaded.taskName !== initialTaskName
-          ? { ...loaded, taskName: initialTaskName }
-          : loaded
-        : {
-            taskId,
-            taskName: initialTaskName,
-            client: uuid,
-            isAssigned: true,
-            loadState: "pending",
-            lastValue: null,
-            samples: [],
-            max: 1,
-            loss: null,
-          };
+    const cachedTasks = getCachedPublicPingTasks();
+    return realPingLines.map((line) => {
+      const name = cachedTasks?.find((task) => task.id === line.taskId)?.name;
       return {
         ...line,
+        taskName:
+          isFallbackTaskName(line.taskName) && name && !isFallbackTaskName(name)
+            ? name
+            : line.taskName,
         buckets: buildPingBuckets(line, pingBucketCount, now),
       };
     });
-  }, [
-    now,
-    homepageMultiPingTaskIds,
-    multiPingActive,
-    pingBucketCount,
-    realPingLines,
-    uuid,
-  ]);
+  }, [now, multiPingActive, pingBucketCount, realPingLines]);
 
   const metaModel = useMemo(() => {
     if (!meta) return null;

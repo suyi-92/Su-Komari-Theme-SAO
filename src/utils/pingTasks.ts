@@ -1,3 +1,9 @@
+import type { PingTask } from "@/types/komari";
+
+export type PingAssignment = Pick<PingTask, "id" | "weight" | "clients"> & {
+  default_on?: boolean;
+};
+
 export type HomepagePingTaskBindings = Record<string, string[]>;
 
 export const HOMEPAGE_MULTI_PING_MIN_COUNT = 1;
@@ -132,13 +138,48 @@ export function resolveHomepagePingTaskIdsByClient(
   clientUuids: string[],
   bindings: HomepagePingTaskBindings,
   multiTaskIds: number[] = [],
+  tasks?: readonly PingAssignment[] | null,
 ): Map<string, number[]> {
   const selectedTaskIds = normalizeHomepageMultiPingTaskIds(multiTaskIds);
   const selectedTaskIdsByClient = new Map<string, number[]>();
 
   if (isHomepageMultiPingConfigured(selectedTaskIds)) {
+    // 区分“后端权威返回了成员字段（含全部为空的空分配）”与“无成员信息的旧接口”：
+    // Lite 的公开任务条目携带 default_on 或非空 clients；仅在确无成员元数据时才回退全局列表。
+    const hasAuthoritativeMembership = Boolean(
+      tasks?.some(
+        (task) =>
+          (Array.isArray(task.clients) && task.clients.length > 0) ||
+          "default_on" in task,
+      ),
+    );
+    if (!hasAuthoritativeMembership) {
+      for (const uuid of clientUuids) {
+        if (uuid) selectedTaskIdsByClient.set(uuid, selectedTaskIds);
+      }
+      return selectedTaskIdsByClient;
+    }
+
+    const byClient = new Map<string, Set<number>>();
+    for (const task of [...(tasks ?? [])].sort(
+      (a, b) => (a.weight ?? 0) - (b.weight ?? 0) || a.id - b.id,
+    )) {
+      if (!Array.isArray(task.clients)) continue;
+      for (const uuid of task.clients) {
+        const assigned = byClient.get(uuid) ?? new Set<number>();
+        assigned.add(task.id);
+        byClient.set(uuid, assigned);
+      }
+    }
     for (const uuid of clientUuids) {
-      if (uuid) selectedTaskIdsByClient.set(uuid, selectedTaskIds);
+      const assigned = byClient.get(uuid);
+      if (!uuid || !assigned) continue;
+      // 保留主题指定的优先顺序；使用独立分区线路的节点按 Lite (weight, id) 顺序展示，逐台计上限。
+      const preferred = selectedTaskIds.filter((id) => assigned.has(id));
+      const ids = preferred.length
+        ? preferred
+        : normalizeHomepageMultiPingTaskIds([...assigned]);
+      if (ids.length) selectedTaskIdsByClient.set(uuid, ids);
     }
     return selectedTaskIdsByClient;
   }
@@ -155,6 +196,7 @@ export function resolveHomepagePingSelections(
   clientUuids: string[],
   bindings: HomepagePingTaskBindings,
   multiTaskIds: number[] = [],
+  tasks?: readonly PingAssignment[] | null,
 ) {
   const normalizedMultiTaskIds =
     normalizeHomepageMultiPingTaskIds(multiTaskIds);
@@ -167,6 +209,7 @@ export function resolveHomepagePingSelections(
         clientUuids,
         {},
         normalizedMultiTaskIds,
+        tasks,
       )
     : new Map<string, number[]>();
 

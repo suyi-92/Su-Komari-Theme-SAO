@@ -185,9 +185,16 @@ export const MultiPingStatus = memo(function MultiPingStatus({
     <div
       className={clsx("multi-ping-status", `is-${density}`, className)}
       role="group"
-      aria-label="三网延迟与丢包"
+      aria-label="线路延迟与丢包"
     >
-      <div className="multi-ping-columns">
+      <div
+        className="multi-ping-columns"
+        style={
+          lines.some((line) => line.taskName.length >= 14)
+            ? { gridTemplateColumns: "minmax(0, 1.85fr) minmax(72px, 1fr)" }
+            : undefined
+        }
+      >
         <MultiPingMetricColumn
           lines={lines}
           metric="latency"

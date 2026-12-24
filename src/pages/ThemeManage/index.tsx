@@ -427,7 +427,10 @@ function calculateSimulatedCarrierLoss(
   const yesterdayCandidateUuids = useMemo(() => yesterdayCandidateNodes.map((n) => n.uuid), [yesterdayCandidateNodes]);
 
   const yesterdayScore = useYesterdayBestLeaderboard(
-    yesterdayCandidateUuids, yesterdayScope, draft.yesterdayBestIncludeIpv6,
+    yesterdayCandidateUuids,
+    yesterdayScope,
+    draft.yesterdayBestIncludeIpv6,
+    draft.overviewCards.includes("yesterdayBest"),
   );
   const yesterdayBestResult = yesterdayScore?.best;
   const yesterdayLeaderboard = yesterdayScore?.leaderboard;

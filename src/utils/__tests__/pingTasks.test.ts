@@ -137,3 +137,44 @@ describe("homepage ping task bindings", () => {
     );
   });
 });
+
+describe("Lite server-specific multi-ping", () => {
+  it("preserves preferred order for dual/single-stack nodes and uses weight order for separate regional routes", () => {
+    const tasks = [
+      { id: 2, weight: 1, clients: ["dual", "v4only"] },
+      { id: 1, weight: 0, clients: ["dual", "v4only"] },
+      { id: 4, weight: 4, clients: ["dual"] },
+      { id: 18, weight: 9, clients: ["de"] },
+      { id: 19, weight: 10, clients: ["de"] },
+      { id: 9, weight: 11, clients: ["us", "de"] },
+      { id: 10, weight: 12, clients: ["us"] },
+      { id: 14, weight: 16, clients: ["jp"] },
+      { id: 20, weight: 20, clients: ["de"] },
+    ];
+    const result = resolveHomepagePingTaskIdsByClient(
+      ["dual", "v4only", "us", "jp", "de", "unassigned"],
+      {},
+      [1, 2, 4],
+      tasks,
+    );
+    expect(result.get("dual")).toEqual([1, 2, 4]);
+    expect(result.get("v4only")).toEqual([1, 2]);
+    expect(result.get("us")).toEqual([9, 10]);
+    expect(result.get("jp")).toEqual([14]);
+    expect(result.get("de")).toEqual([18, 19, 9, 20]);
+    expect(result.has("unassigned")).toBe(false);
+    // Legacy Komari task without default_on and empty clients falls back to global selection
+    expect(
+      resolveHomepagePingTaskIdsByClient(["n"], {}, [1, 2], [{ id: 1, weight: 1, clients: [] }]).get("n"),
+    ).toEqual([1, 2]);
+    // Authoritative Lite task with default_on present and empty clients yields zero phantom rows
+    expect(
+      resolveHomepagePingTaskIdsByClient(
+        ["n"],
+        {},
+        [1, 2],
+        [{ id: 1, weight: 1, clients: [], default_on: false }],
+      ).has("n"),
+    ).toBe(false);
+  });
+});

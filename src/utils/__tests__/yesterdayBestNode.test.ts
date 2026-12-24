@@ -400,5 +400,54 @@ describe("yesterdayBestNode utils", () => {
     expect(avgResult?.nodeCount).toBe(3);
     expect(avgResult?.qualifiedCount).toBe(3);
   });
+
+  it("hydrates memory cache from localStorage across page reloads without stretching the 30-minute TTL", async () => {
+    vi.mocked(getPublicPingTasks).mockResolvedValue(carrierTasks);
+    vi.mocked(getPingOverviewStats).mockResolvedValue(
+      carrierTasks.map(({ id }) => scoreStat(id, "node-a")),
+    );
+    const candidates = ["node-a"];
+    const first = await calculateYesterdayBestLeaderboard(candidates, { now: scoreNow });
+    expect(first.best?.uuid).toBe("node-a");
+    expect(getPingOverviewStats).toHaveBeenCalledTimes(1);
+
+    // Simulate browser reload: clear in-memory Map while preserving localStorage
+    const savedStorage = { ...store };
+    clearYesterdayBestDisplayCache();
+    Object.assign(store, savedStorage);
+
+    // 20 minutes after initial fetch (< 30m TTL): should hit localStorage with 0 RPC calls
+    const reloadAt20m = await calculateYesterdayBestLeaderboard(candidates, {
+      now: scoreNow + 20 * 60_000,
+    });
+    expect(reloadAt20m.best?.uuid).toBe("node-a");
+    expect(getPingOverviewStats).toHaveBeenCalledTimes(1);
+
+    // 15 minutes later (35m since original timestamp > 30m TTL): must expire rather than stretch TTL
+    expect(
+      getMemoryYesterdayLeaderboardResult(candidates, { now: scoreNow + 35 * 60_000 }),
+    ).toBeUndefined();
+    expect(reloadAt20m.timestamp).toBe(scoreNow);
+  });
+
+  it("rejects malformed, non-finite, or out-of-candidate persisted leaderboard rows without throwing", () => {
+    const key = "komaritheme:yesterday-leaderboard:v2:tri:ipv4";
+    const validMeta = {
+      date: "2026-11-08",
+      timestamp: scoreNow,
+      candidateKey: JSON.stringify(["node-a"]),
+    };
+
+    for (const badBoard of [
+      [null],
+      [{ uuid: "node-a", date: "2026-11-08", score: null, avgLatency: 20, avgLoss: 0, cv: 0.01, spikeRatio: 1, sampleCount: 100, rank: 1, isQualified: true }],
+      [{ uuid: "other-node", date: "2026-11-08", score: 98, avgLatency: 20, avgLoss: 0, cv: 0.01, spikeRatio: 1, sampleCount: 100, rank: 1, isQualified: true }],
+    ]) {
+      clearYesterdayBestDisplayCache();
+      store[key] = JSON.stringify({ ...validMeta, leaderboard: badBoard });
+      expect(getYesterdayLeaderboardCache("tri", scoreNow + 1_000, false, ["node-a"])).toBeNull();
+      expect(getMemoryYesterdayLeaderboardResult(["node-a"], { now: scoreNow + 1_000 })).toBeUndefined();
+    }
+  });
 });
 

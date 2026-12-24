@@ -3,6 +3,8 @@ import {
   buildPingOverviewMap,
   buildPingBuckets,
   buildPingOverviewItems,
+  pruneCompatibleOverviewRows,
+  readPingOverviewCache,
   resolveHomepagePingRequestMode,
   selectPersistablePingOverview,
 } from "@/hooks/usePingOverview";
@@ -536,5 +538,124 @@ describe("homepage ping polling selection", () => {
     expect(persistable?.singleItems[0]?.[0]).toBe("node-a");
     expect(persistable?.multiLines).toHaveLength(1);
     expect(persistable?.multiLines[0]?.[0]).toBe("node-a");
+  });
+
+  it("requests the actual target series for each server and never mixes carrier samples", async () => {
+    const catalog = [
+      { id: 1, name: "电信", clients: ["ordinary"] },
+      { id: 9, name: "West", clients: ["us"] },
+      { id: 14, name: "East", clients: ["jp"] },
+    ].map((item) => ({
+      ...item,
+      weight: item.id,
+      interval: 15,
+      loss: 0,
+      type: "icmp" as const,
+      target: "",
+    }));
+    const calls: Array<[number, string[]]> = [];
+    const result = await buildPingOverviewMap(
+      1,
+      ["ordinary", "us", "jp"],
+      {},
+      [1],
+      undefined,
+      undefined,
+      async (_hours, taskId, options) => {
+        calls.push([taskId!, [...(options?.entityIds ?? [])]]);
+        const task = catalog.find((t) => t.id === taskId)!;
+        return {
+          records: [{ task_id: task.id, time: 1000, value: task.id, client: task.clients[0]!, loss: 0 }],
+          tasks: [task],
+          stats: [],
+          intervalSeconds: 15,
+        };
+      },
+      undefined,
+      undefined,
+      async () => catalog,
+    );
+    expect(calls).toEqual([
+      [1, ["ordinary"]],
+      [9, ["us"]],
+      [14, ["jp"]],
+    ]);
+    expect(result.multiLines.get("us")?.map((line) => [line.taskName, line.lastValue])).toEqual([["West", 9]]);
+    expect(result.multiLines.get("jp")?.map((line) => [line.taskName, line.lastValue])).toEqual([["East", 14]]);
+  });
+
+  it("does not substitute global carriers when assignment loading fails", async () => {
+    const request = vi.fn(async () => ({ records: [], tasks: [], stats: [], intervalSeconds: 15 }));
+    await expect(
+      buildPingOverviewMap(
+        1,
+        ["home"],
+        {},
+        [1, 2],
+        undefined,
+        undefined,
+        request,
+        undefined,
+        undefined,
+        async () => {
+          throw new Error("task list unavailable");
+        },
+      ),
+    ).rejects.toThrow("task list unavailable");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("dispatches series requests before batch stats and rejects empty/mismatched cache keys or incompatible rows", async () => {
+    const order: string[] = [];
+    await buildPingOverviewMap(
+      1,
+      ["node-a"],
+      {},
+      [1, 2],
+      undefined,
+      undefined,
+      async (_hours, taskId) => {
+        order.push(`series:${taskId}`);
+        return pingOverviewResponse(taskId ?? 1, 20);
+      },
+      async () => {
+        order.push("stats");
+        return [];
+      },
+    );
+    expect(order).toEqual(["series:1", "series:2", "stats"]);
+
+    expect(readPingOverviewCache("")).toBeNull();
+    const pruned = pruneCompatibleOverviewRows(
+      ["node-a"],
+      {},
+      [2],
+      {
+        singleItems: new Map(),
+        multiLines: new Map([
+          [
+            "node-a",
+            [
+              {
+                taskId: 1,
+                taskName: "电信",
+                client: "node-a",
+                isAssigned: true,
+                loadState: "ready",
+                lastValue: 15,
+                samples: [],
+                max: 50,
+                loss: 0,
+              },
+            ],
+          ],
+        ]),
+      },
+      [
+        { id: 1, name: "电信", weight: 0, interval: 15, loss: 0, type: "tcp", target: "", clients: ["node-a"] },
+        { id: 2, name: "联通", weight: 1, interval: 15, loss: 0, type: "tcp", target: "", clients: ["node-a"] },
+      ],
+    );
+    expect(pruned.multiLines.has("node-a")).toBe(false);
   });
 });

@@ -264,14 +264,19 @@ function resolvePingAssignmentKey(
     singleTaskIdsByClient,
     multiTaskIdsByClient,
     requestedTaskIdsByClient,
-  } = resolveHomepagePingSelections(normalizedUuids, bindings, multiTaskIds);
+  } = resolveHomepagePingSelections(
+    normalizedUuids,
+    bindings,
+    multiTaskIds,
+    getCachedPublicPingTasks(),
+  );
   const selectedTaskIds = new Set(
     Array.from(requestedTaskIdsByClient.values()).flat(),
   );
   if (selectedTaskIds.size === 0) return "";
   return [
     `single:${buildAssignmentKey(singleTaskIdsByClient)}`,
-    `multi:${buildAssignmentKey(multiTaskIdsByClient)}`,
+    `assigned:${buildAssignmentKey(multiTaskIdsByClient)}`,
   ].join("|");
 }
 
@@ -375,6 +380,24 @@ export async function buildPingOverviewMap(
     };
   }
 
+  // 多线模式先获取任务成员关系，再按各节点实际分配请求曲线，任务名复用同一份结果。
+  const tasksLoader =
+    loadTasks ?? (loadOverview === getPingOverview ? getPublicPingTasks : null);
+  const tasksRequest = tasksLoader
+    ? withTimeoutSignal(
+        (requestSignal) => tasksLoader({ signal: requestSignal }),
+        6_000,
+        signal,
+      ).catch((error) => {
+        // 首次加载缺少任务清单时抛出等待下一轮，避免给独立分区线路套用全局运营商标签。
+        if (multiTaskIds.length) throw error;
+        return getCachedPublicPingTasks() ?? [];
+      })
+    : null;
+  const assignments =
+    multiTaskIds.length && tasksRequest ? await tasksRequest : null;
+  signal?.throwIfAborted();
+
   const {
     singleTaskIdsByClient,
     multiTaskIdsByClient,
@@ -383,13 +406,14 @@ export async function buildPingOverviewMap(
     normalizedUuids,
     bindings,
     multiTaskIds,
+    assignments,
   );
   const selectedTaskIds = Array.from(
     new Set(Array.from(requestedTaskIdsByClient.values()).flat()),
   ).sort((left, right) => left - right);
   const assignmentKey = [
     `single:${buildAssignmentKey(singleTaskIdsByClient)}`,
-    `multi:${buildAssignmentKey(multiTaskIdsByClient)}`,
+    `assigned:${buildAssignmentKey(multiTaskIdsByClient)}`,
   ].join("|");
 
   if (selectedTaskIds.length === 0) {
@@ -412,7 +436,7 @@ export async function buildPingOverviewMap(
 
   const itemsByTask = new Map<number, Map<string, PingOverviewItem>>();
   const taskNames = new Map<number, string>();
-  const cachedTasks = getCachedPublicPingTasks();
+  const cachedTasks = assignments ?? getCachedPublicPingTasks();
   if (cachedTasks) {
     for (const task of cachedTasks) {
       if (task.name && !isFallbackTaskName(task.name)) {
@@ -600,36 +624,9 @@ export async function buildPingOverviewMap(
 
   const batchStatsLoader =
     loadStats ?? (loadOverview === getPingOverview ? getPingOverviewStats : null);
-  const batchStatsRequest = batchStatsLoader
-    ? withTimeoutSignal(
-        (requestSignal) =>
-          batchStatsLoader(hours, selectedTaskIds, {
-            signal: requestSignal,
-            entityIds: normalizedUuids,
-          }),
-        PING_REQUEST_TIMEOUT_MS,
-        signal,
-      )
-        .then((stats) => {
-          batchedStats = stats;
-          rebuildLoadedItems();
-          emitProgress();
-          return stats;
-        })
-        .catch(() => [] as PingTaskStats[])
-    : Promise.resolve([] as PingTaskStats[]);
 
-  const batchTasksLoader =
-    loadTasks ?? (loadOverview === getPingOverview ? getPublicPingTasks : null);
-  const batchTasksRequest = batchTasksLoader
-    ? withTimeoutSignal(
-        (requestSignal) =>
-          batchTasksLoader({
-            signal: requestSignal,
-          }),
-        PING_REQUEST_TIMEOUT_MS,
-        signal,
-      )
+  const batchTasksRequest = tasksRequest
+    ? tasksRequest
         .then((tasks) => {
           let hasNewName = false;
           for (const task of tasks) {
@@ -655,6 +652,9 @@ export async function buildPingOverviewMap(
   // 之后每个任务完成或失败时再按任务更新状态。
   emitProgress();
 
+  // Lite 的 /api/rpc2 WebSocket 按连接顺序串行处理请求：必须先派发全部轻量级曲线查询
+  // (max_points=24)，待曲线渲染完成后再发起较重的 getPingMetricStats，彻底消除统计请求
+  // 对首屏曲线的队头阻塞，且每次均用当轮新鲜统计避免跨轮次陈旧值覆盖。
   const overviewRequest = Promise.all(
     selectedTaskIds.map(async (taskId) => {
       try {
@@ -690,9 +690,40 @@ export async function buildPingOverviewMap(
     }),
   );
 
-  await Promise.all([batchTasksRequest, batchStatsRequest, overviewRequest]);
+  await Promise.all([batchTasksRequest, overviewRequest]);
+
+  const assignedEntityIds = normalizedUuids.filter(
+    (uuid) => (requestedTaskIdsByClient.get(uuid)?.length ?? 0) > 0,
+  );
+  if (
+    batchStatsLoader &&
+    assignedEntityIds.length > 0 &&
+    successfulTaskIds.size > 0 &&
+    !signal?.aborted
+  ) {
+    await withTimeoutSignal(
+      (requestSignal) =>
+        batchStatsLoader(hours, selectedTaskIds, {
+          signal: requestSignal,
+          entityIds: assignedEntityIds,
+        }),
+      PING_REQUEST_TIMEOUT_MS,
+      signal,
+    )
+      .then((stats) => {
+        if (signal?.aborted) return [];
+        batchedStats = stats;
+        rebuildLoadedItems();
+        emitProgress();
+        return stats;
+      })
+      .catch(() => [] as PingTaskStats[]);
+  }
+
   return buildResult();
 }
+
+export type MultiPingCatalogState = "pending" | "ready" | "error";
 
 interface PingOverviewStoreState {
   assignmentKey: string;
@@ -798,7 +829,10 @@ function parsePingOverviewCache(
       typeof parsed.savedAt !== "number" ||
       !Number.isFinite(parsed.savedAt) ||
       !Array.isArray(parsed.singleItems) ||
-      !Array.isArray(parsed.multiLines)
+      !Array.isArray(parsed.multiLines) ||
+      (parsed.multiLines.length > 0 &&
+        (typeof parsed.assignmentKey !== "string" ||
+          !parsed.assignmentKey.includes("|assigned:")))
     ) {
       return null;
     }
@@ -853,25 +887,21 @@ function parsePingOverviewCache(
   }
 }
 
-function readPingOverviewCache(
-  _assignmentKey?: string,
+export function readPingOverviewCache(
+  assignmentKey: string,
 ): Omit<PingOverviewCachePayload, "version" | "savedAt" | "assignmentKey"> | null {
+  if (!assignmentKey) return null;
   const cached = parsePingOverviewCache(getRawPingCache());
-  if (!cached) return null;
-  // SWR: 无论上次保存时间距今多久，均立即可用作 Stale 数据，消除占位符闪烁
+  if (!cached || cached.assignmentKey !== assignmentKey) {
+    return null;
+  }
+  // 仅在非空任务分配键严格一致时复用上次结果，防止空键通配或错配重标旧运营商数据。
   return cached;
 }
 
 function getInitialPingOverviewState(): PingOverviewStoreState {
-  const cached = parsePingOverviewCache(getRawPingCache());
-  if (cached && (cached.singleItems.length > 0 || cached.multiLines.length > 0)) {
-    return {
-      assignmentKey: cached.assignmentKey,
-      intervalMs: cached.intervalMs,
-      singleItems: new Map(cached.singleItems),
-      multiLines: new Map(cached.multiLines),
-    };
-  }
+  // 模块初始化时尚未知晓当前可见节点与任务分配，不能盲装入未校验的持久化行；
+  // 挂载后由 ensurePingOverviewStarted 按精确 assignmentKey 读取 SWR 缓存。
   return {
     assignmentKey: "",
     intervalMs: DEFAULT_PING_REFRESH_INTERVAL,
@@ -882,6 +912,15 @@ function getInitialPingOverviewState(): PingOverviewStoreState {
 
 let pingOverviewState: PingOverviewStoreState = getInitialPingOverviewState();
 let pingOverviewStatus: PingOverviewStatusSnapshot = EMPTY_PING_STATUS;
+let multiPingCatalogState: MultiPingCatalogState = "pending";
+const multiCatalogListeners = new Set<Listener>();
+
+function setMultiPingCatalogState(next: MultiPingCatalogState) {
+  if (multiPingCatalogState === next) return;
+  multiPingCatalogState = next;
+  for (const listener of multiCatalogListeners) listener();
+}
+
 let scheduledVisibleUuids: string[] = [];
 let scheduledVisibleKey = "";
 let scheduledBindings: HomepagePingTaskBindings = {};
@@ -1216,6 +1255,9 @@ async function refreshPingOverview() {
       undefined,
       (progress) => {
         if (!isCurrent()) return;
+        if (scheduledMultiTaskIds.length > 0) {
+          setMultiPingCatalogState("ready");
+        }
         commitPingOverview(
           progress.assignmentKey,
           progress.intervalMs,
@@ -1236,6 +1278,9 @@ async function refreshPingOverview() {
         : next.successfulTaskIds.length > 0
           ? "ready"
           : "error";
+      if (scheduledMultiTaskIds.length > 0) {
+        setMultiPingCatalogState("ready");
+      }
       commitPingOverview(
         next.assignmentKey,
         next.intervalMs,
@@ -1258,6 +1303,9 @@ async function refreshPingOverview() {
     }
   } catch {
     if (isCurrent()) {
+      if (scheduledMultiTaskIds.length > 0 && multiPingCatalogState !== "ready") {
+        setMultiPingCatalogState("error");
+      }
       setPingOverviewStatus(
         hasCachedOverview ? "ready" : "error",
         false,
@@ -1267,6 +1315,54 @@ async function refreshPingOverview() {
   } finally {
     if (pingAbortController === controller) pingAbortController = null;
   }
+}
+
+export function pruneCompatibleOverviewRows(
+  visibleUuids: string[],
+  bindings: HomepagePingTaskBindings,
+  multiTaskIds: number[],
+  prevState: Pick<PingOverviewStoreState, "singleItems" | "multiLines">,
+  cachedCatalog = getCachedPublicPingTasks(),
+) {
+  // 多线模式下若尚未拿到任务目录，绝不复用旧行，防止把旧任务数据贴到未知分配上。
+  if (multiTaskIds.length > 0 && !cachedCatalog) {
+    return {
+      singleItems: new Map<string, PingOverviewItem>(),
+      multiLines: new Map<string, HomepagePingLine[]>(),
+    };
+  }
+  const { singleTaskIdsByClient, multiTaskIdsByClient } =
+    resolveHomepagePingSelections(
+      visibleUuids,
+      bindings,
+      multiTaskIds,
+      cachedCatalog,
+    );
+  const singleItems = new Map<string, PingOverviewItem>();
+  if (multiTaskIds.length === 0) {
+    // 单线模式仅当旧 assignmentKey 中该节点绑定同一个 taskId 时保留，禁止跨任务复用。
+    for (const [uuid, ids] of singleTaskIdsByClient) {
+      const taskId = ids[0];
+      const existing = prevState.singleItems.get(uuid);
+      if (taskId != null && existing && pingOverviewState.assignmentKey.includes(`${uuid}:${taskId}`)) {
+        singleItems.set(uuid, existing);
+      }
+    }
+  }
+  const multiLines = new Map<string, HomepagePingLine[]>();
+  for (const [uuid, allowedIds] of multiTaskIdsByClient) {
+    const prevLines = prevState.multiLines.get(uuid);
+    if (!prevLines || allowedIds.length === 0) continue;
+    const matched: HomepagePingLine[] = [];
+    for (const taskId of allowedIds) {
+      const found = prevLines.find((line) => line.taskId === taskId);
+      if (found) matched.push(found);
+    }
+    if (matched.length > 0) {
+      multiLines.set(uuid, matched);
+    }
+  }
+  return { singleItems, multiLines };
 }
 
 function ensurePingOverviewStarted(
@@ -1294,22 +1390,33 @@ function ensurePingOverviewStarted(
       window.clearTimeout(pingRefreshTimer);
       pingRefreshTimer = null;
     }
+    const cachedCatalog = getCachedPublicPingTasks();
     const assignmentKey = resolvePingAssignmentKey(
       normalizedVisibleUuids,
       bindings,
       multiTaskIds,
     );
     const cached = readPingOverviewCache(assignmentKey);
+    const pruned = cached
+      ? null
+      : pruneCompatibleOverviewRows(
+          normalizedVisibleUuids,
+          bindings,
+          multiTaskIds,
+          pingOverviewState,
+          cachedCatalog,
+        );
     const singleItems = cached
       ? new Map(cached.singleItems)
-      : pingOverviewState.singleItems.size > 0
-        ? pingOverviewState.singleItems
-        : new Map();
+      : (pruned?.singleItems ?? new Map());
     const multiLines = cached
       ? new Map(cached.multiLines)
-      : pingOverviewState.multiLines.size > 0
-        ? pingOverviewState.multiLines
-        : new Map();
+      : (pruned?.multiLines ?? new Map());
+    if (multiTaskIds.length > 0) {
+      setMultiPingCatalogState(cached || cachedCatalog ? "ready" : "pending");
+    } else {
+      setMultiPingCatalogState("ready");
+    }
     const hasData = singleItems.size > 0 || multiLines.size > 0;
     commitPingOverview(
       assignmentKey,
@@ -1317,7 +1424,9 @@ function ensurePingOverviewStarted(
       singleItems,
       multiLines,
       {
-        status: hasData ? "ready" : "loading",
+        status: hasData || (multiTaskIds.length > 0 && cachedCatalog != null && !assignmentKey)
+          ? "ready"
+          : "loading",
         isRefreshing: true,
       },
     );
@@ -1453,6 +1562,29 @@ export function useNodePingOverviewLines(
   const getSnapshot = useCallback(
     () => (uuid && enabled ? getPingLinesSnapshot(uuid) : EMPTY_PING_LINES),
     [enabled, uuid],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+function subscribeToMultiCatalog(listener: Listener) {
+  multiCatalogListeners.add(listener);
+  return () => {
+    multiCatalogListeners.delete(listener);
+  };
+}
+
+function getMultiCatalogSnapshot(): MultiPingCatalogState {
+  return multiPingCatalogState;
+}
+
+export function useMultiPingCatalogState(enabled = true): MultiPingCatalogState {
+  const subscribe = useCallback(
+    (cb: Listener) => (enabled ? subscribeToMultiCatalog(cb) : () => undefined),
+    [enabled],
+  );
+  const getSnapshot = useCallback(
+    () => (enabled ? getMultiCatalogSnapshot() : "ready"),
+    [enabled],
   );
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }

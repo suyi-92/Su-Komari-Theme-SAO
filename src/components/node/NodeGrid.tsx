@@ -988,7 +988,13 @@ export function NodeGrid() {
     if (yesterdayScore && yesterdayBestDisplay && yesterdayScore === getMemoryYesterdayLeaderboardResult(
       yesterdayCandidateUuids, { scope: yesterdayScope, includeIpv6: yesterdayIncludeIpv6 },
     )) {
-      setYesterdayBestDisplayCache(yesterdayBestDisplay, yesterdayCandidateUuids, yesterdayScope, undefined, yesterdayIncludeIpv6);
+      setYesterdayBestDisplayCache(
+        yesterdayBestDisplay,
+        yesterdayCandidateUuids,
+        yesterdayScope,
+        yesterdayScore.timestamp,
+        yesterdayIncludeIpv6,
+      );
     }
   }, [yesterdayScore, yesterdayBestDisplay, yesterdayCandidateUuids, yesterdayScope, yesterdayIncludeIpv6]);
 
